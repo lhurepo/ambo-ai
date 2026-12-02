@@ -65,7 +65,7 @@ ${pdfPrompt}
 ${customInstruction ? `\nONE-OFF ADJUSTMENT FOR THIS EXPORT:\n${customInstruction}` : ""}
 
 SECTIONS TO FORMAT (${sections.length}):
-${JSON.stringify(sections).slice(0, 22000)}`;
+${JSON.stringify(sections).slice(0, 60000)}`;
 
     const raw = await callLlmCompletion(
       config,
@@ -73,7 +73,7 @@ ${JSON.stringify(sections).slice(0, 22000)}`;
         { role: "system", content: sysPrompt },
         { role: "user", content: userMsg },
       ],
-      { jsonMode: true, maxTokens: 4096, temperature: 0.4, timeoutMs: 90_000 }
+      { jsonMode: true, maxTokens: 8192, temperature: 0.4, timeoutMs: 90_000 }
     );
 
     const parsed = extractJsonBlock(raw);

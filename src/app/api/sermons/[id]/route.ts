@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
 import fs from "fs";
-import path from "path";
 import { and, asc, eq } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { chatMessages, clips, sermonAssets, sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
-import { isValidUuid } from "@/lib/security";
+import { startSermonPipeline } from "@/lib/jobs/pipeline";
+import { getRendersDir, getUploadsDir, resolveStoredDataFilePath } from "@/lib/paths";
+import { assertSafeDataPath, isValidUuid } from "@/lib/security";
 
 export async function GET(
   _req: Request,
@@ -43,16 +44,21 @@ export async function GET(
     .where(eq(clips.sermonId, id))
     .orderBy(asc(clips.startMs))
     .all()
-    .map((c) => ({
-      ...c,
-      captionSettings: (() => {
-        try {
-          return JSON.parse(c.captionSettingsJson);
-        } catch {
-          return {};
-        }
-      })(),
-    }));
+    .map((c) => {
+      const resolvedClip = resolveStoredDataFilePath(c.renderedPath);
+      return {
+        ...c,
+        renderedPath:
+          resolvedClip && fs.existsSync(resolvedClip) ? resolvedClip : c.renderedPath,
+        captionSettings: (() => {
+          try {
+            return JSON.parse(c.captionSettingsJson);
+          } catch {
+            return {};
+          }
+        })(),
+      };
+    });
 
   const chats = db
     .select()
@@ -79,6 +85,19 @@ export async function GET(
     }
   } catch {}
 
+  let pdfState = {};
+  try {
+    pdfState = sermon.pdfStateJson ? JSON.parse(sermon.pdfStateJson) : {};
+  } catch {}
+
+  let workspaceState = {};
+  try {
+    workspaceState = sermon.workspaceStateJson ? JSON.parse(sermon.workspaceStateJson) : {};
+  } catch {}
+
+  const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
+  const resolvedManuscript = resolveStoredDataFilePath(sermon.manuscriptPath);
+
   return NextResponse.json({
     sermon: {
       id: sermon.id,
@@ -93,8 +112,10 @@ export async function GET(
       progress: sermon.progress,
       progressMessage: sermon.progressMessage,
       errorMessage: sermon.errorMessage,
-      hasMedia: Boolean(sermon.mediaPath),
-      hasManuscript: Boolean(sermon.manuscriptPath || sermon.manuscriptText),
+      hasMedia: Boolean(resolvedMedia && fs.existsSync(resolvedMedia)),
+      hasManuscript: Boolean(
+        (resolvedManuscript && fs.existsSync(resolvedManuscript)) || sermon.manuscriptText
+      ),
       mediaFileName: sermon.mediaFileName,
       manuscriptFileName: sermon.manuscriptFileName,
       manuscriptText: sermon.manuscriptText,
@@ -104,6 +125,8 @@ export async function GET(
       clipsUnseen: Boolean(sermon.clipsUnseen),
       segments,
       faceTrack,
+      pdfState,
+      workspaceState,
       createdAt: sermon.createdAt,
       updatedAt: sermon.updatedAt,
     },
@@ -133,12 +156,30 @@ export async function PATCH(
   if (!sermon) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
   const body = await req.json();
+
+  if (body.action === "retry") {
+    db.update(sermons)
+      .set({
+        status: "queued",
+        progress: 5,
+        progressMessage: "Retrying sermon processing...",
+        errorMessage: null,
+        updatedAt: Date.now(),
+      })
+      .where(eq(sermons.id, id))
+      .run();
+    startSermonPipeline(id);
+    return NextResponse.json({ ok: true, retried: true });
+  }
+
   const updates: Partial<{
     title: string;
     speaker: string;
     topic: string;
     seriesName: string;
     tagsJson: string;
+    pdfStateJson: string;
+    workspaceStateJson: string;
     clipsUnseen: number;
     updatedAt: number;
   }> = { updatedAt: Date.now() };
@@ -160,6 +201,20 @@ export async function PATCH(
       .map((s: string) => s.trim().slice(0, 32))
       .slice(0, 12);
     updates.tagsJson = JSON.stringify(clean);
+  }
+  if (body.pdfState && typeof body.pdfState === "object") {
+    let prev = {};
+    try {
+      prev = sermon.pdfStateJson ? JSON.parse(sermon.pdfStateJson) : {};
+    } catch {}
+    updates.pdfStateJson = JSON.stringify({ ...prev, ...body.pdfState });
+  }
+  if (body.workspaceState && typeof body.workspaceState === "object") {
+    let prev = {};
+    try {
+      prev = sermon.workspaceStateJson ? JSON.parse(sermon.workspaceStateJson) : {};
+    } catch {}
+    updates.workspaceStateJson = JSON.stringify({ ...prev, ...body.workspaceState });
   }
   if (typeof body.clipsUnseen === "boolean") updates.clipsUnseen = body.clipsUnseen ? 1 : 0;
 
@@ -185,7 +240,8 @@ export async function DELETE(
 
   const { searchParams } = new URL(req.url);
   if (searchParams.get("only") === "manuscript") {
-    if (sermon.manuscriptPath) fs.rmSync(sermon.manuscriptPath, { force: true });
+    const resolvedManu = resolveStoredDataFilePath(sermon.manuscriptPath);
+    if (resolvedManu) fs.rmSync(resolvedManu, { force: true });
     db.update(sermons)
       .set({
         manuscriptPath: null,
@@ -204,8 +260,10 @@ export async function DELETE(
   db.delete(sermonAssets).where(eq(sermonAssets.sermonId, id)).run();
   db.delete(sermons).where(eq(sermons.id, id)).run();
 
-  fs.rmSync(path.join(process.cwd(), "data", "uploads", id), { recursive: true, force: true });
-  fs.rmSync(path.join(process.cwd(), "data", "renders", id), { recursive: true, force: true });
+  try {
+    fs.rmSync(assertSafeDataPath(getUploadsDir(id)), { recursive: true, force: true });
+    fs.rmSync(assertSafeDataPath(getRendersDir(id)), { recursive: true, force: true });
+  } catch {}
 
   return NextResponse.json({ ok: true });
 }

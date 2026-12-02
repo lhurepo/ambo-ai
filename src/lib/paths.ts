@@ -1,0 +1,245 @@
+import fs from "fs";
+import os from "os";
+import path from "path";
+
+export interface StorageConfig {
+  customDataDir?: string;
+}
+
+export function getAppRootDir(): string {
+  return path.resolve(process.env.AMBO_APP_DIR || process.cwd());
+}
+
+export function getBundledResourcesDir(): string {
+  if (process.env.AMBO_RESOURCES_DIR) {
+    return path.resolve(process.env.AMBO_RESOURCES_DIR);
+  }
+  return getAppRootDir();
+}
+
+export function isDesktopMode(): boolean {
+  return process.env.AMBO_DESKTOP === "1";
+}
+
+export function getBaseUserDataDir(): string {
+  if (process.env.AMBO_USER_DATA_DIR && process.env.AMBO_USER_DATA_DIR.trim()) {
+    return path.resolve(process.env.AMBO_USER_DATA_DIR.trim());
+  }
+  if (isDesktopMode()) {
+    const home = os.homedir();
+    if (process.platform === "darwin") {
+      return path.join(home, "Library", "Application Support", "Ambo AI");
+    }
+    if (process.platform === "win32") {
+      return path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "Ambo AI");
+    }
+    return path.join(process.env.XDG_CONFIG_HOME || path.join(home, ".config"), "Ambo AI");
+  }
+  return getAppRootDir();
+}
+
+export function getStorageConfigPath(): string {
+  return path.join(getBaseUserDataDir(), "storage-config.json");
+}
+
+export function readStorageConfig(): StorageConfig {
+  try {
+    const cfgPath = getStorageConfigPath();
+    if (!fs.existsSync(cfgPath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as StorageConfig;
+    if (parsed && typeof parsed.customDataDir === "string" && parsed.customDataDir.trim()) {
+      return { customDataDir: path.resolve(parsed.customDataDir.trim()) };
+    }
+  } catch {}
+  return {};
+}
+
+export function writeStorageConfig(cfg: StorageConfig): void {
+  const cfgPath = getStorageConfigPath();
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+}
+
+export function getDefaultDataDir(): string {
+  if (process.env.AMBO_USER_DATA_DIR || isDesktopMode()) {
+    return path.join(getBaseUserDataDir(), "data");
+  }
+  return path.join(getAppRootDir(), "data");
+}
+
+export function getDataDir(): string {
+  const cfg = readStorageConfig();
+  if (cfg.customDataDir) {
+    try {
+      fs.mkdirSync(cfg.customDataDir, { recursive: true });
+      return cfg.customDataDir;
+    } catch {
+      // Fall back safely to default userData dir if external drive is disconnected
+    }
+  }
+  const fallback = getDefaultDataDir();
+  fs.mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
+
+const globalForPaths = globalThis as unknown as {
+  __amboLegacyMigratedFor?: string;
+};
+
+export function migrateLegacyDataIfNeeded(): void {
+  const targetDir = getDataDir();
+  if (globalForPaths.__amboLegacyMigratedFor === targetDir) return;
+  globalForPaths.__amboLegacyMigratedFor = targetDir;
+
+  if (!process.env.AMBO_USER_DATA_DIR && !isDesktopMode()) return;
+
+  const targetDb = path.join(targetDir, "amboai.db");
+  if (fs.existsSync(targetDb)) return;
+
+  const candidates = [
+    process.env.AMBO_LEGACY_DATA_DIR ? path.resolve(process.env.AMBO_LEGACY_DATA_DIR) : "",
+    path.join(getAppRootDir(), "data"),
+    path.join(os.homedir(), "ambo-ai", "data"),
+  ].filter(Boolean);
+
+  for (const legacyDir of candidates) {
+    if (path.resolve(legacyDir) === path.resolve(targetDir)) continue;
+    const legacyDb = path.join(legacyDir, "amboai.db");
+    if (!fs.existsSync(legacyDb)) continue;
+
+    fs.mkdirSync(targetDir, { recursive: true });
+    for (const fileName of ["amboai.db", "amboai.db-wal", "amboai.db-shm", ".secret.key"]) {
+      const src = path.join(legacyDir, fileName);
+      const dst = path.join(targetDir, fileName);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        fs.copyFileSync(src, dst);
+      }
+    }
+    for (const subDir of ["uploads", "renders"]) {
+      const src = path.join(legacyDir, subDir);
+      const dst = path.join(targetDir, subDir);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        fs.cpSync(src, dst, { recursive: true, force: false });
+      }
+    }
+    break;
+  }
+}
+
+export function getUploadsDir(sermonId?: string): string {
+  const base = path.join(getDataDir(), "uploads");
+  return sermonId ? path.join(base, sermonId) : base;
+}
+
+export function getRendersDir(sermonId?: string): string {
+  const base = path.join(getDataDir(), "renders");
+  return sermonId ? path.join(base, sermonId) : base;
+}
+
+export function getFontsDir(): string {
+  const candidates = [
+    process.env.AMBO_FONTS_DIR ? path.resolve(process.env.AMBO_FONTS_DIR) : "",
+    path.join(getBundledResourcesDir(), "fonts"),
+    path.join(getAppRootDir(), "data", "fonts"),
+    path.join(getAppRootDir(), "public", "fonts"),
+  ].filter(Boolean);
+
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return path.join(getAppRootDir(), "data", "fonts");
+}
+
+export function getBrandGardenDir(): string {
+  const candidates = [
+    process.env.AMBO_BRAND_DIR ? path.resolve(process.env.AMBO_BRAND_DIR) : "",
+    path.join(getBundledResourcesDir(), "public", "brand", "garden"),
+    path.join(getBundledResourcesDir(), "standalone", "public", "brand", "garden"),
+    path.join(getAppRootDir(), "public", "brand", "garden"),
+  ].filter(Boolean);
+
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return path.join(getAppRootDir(), "public", "brand", "garden");
+}
+
+export function getPythonWorkerScriptsDir(): string {
+  const candidates = [
+    process.env.AMBO_PYTHON_WORKER_DIR ? path.resolve(process.env.AMBO_PYTHON_WORKER_DIR) : "",
+    path.join(getBundledResourcesDir(), "python-worker"),
+    path.join(getAppRootDir(), "python-worker"),
+  ].filter(Boolean);
+
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "transcribe.py"))) return dir;
+  }
+  return path.join(getAppRootDir(), "python-worker");
+}
+
+export function getPythonVenvDir(): string {
+  if (process.env.AMBO_PYTHON_VENV_DIR) {
+    return path.resolve(process.env.AMBO_PYTHON_VENV_DIR);
+  }
+  if (process.env.AMBO_USER_DATA_DIR || isDesktopMode()) {
+    return path.join(getBaseUserDataDir(), "python-venv");
+  }
+  return path.join(getAppRootDir(), "python-worker", ".venv");
+}
+
+export function getPythonVenvBin(): string {
+  const venvDir = getPythonVenvDir();
+  if (process.platform === "win32") {
+    return path.join(venvDir, "Scripts", "python.exe");
+  }
+  return path.join(venvDir, "bin", "python");
+}
+
+/**
+ * Re-bases a stored media or render path onto the current active `getDataDir()`
+ * if the storage folder was moved, restored from backup, or migrated from web mode.
+ */
+export function resolveStoredDataFilePath(storedPath: string | null | undefined): string | null {
+  if (!storedPath || !storedPath.trim()) return null;
+  const activeDataDir = path.resolve(getDataDir());
+  const normalized = path.resolve(storedPath);
+
+  if (
+    (normalized === activeDataDir || normalized.startsWith(activeDataDir + path.sep)) &&
+    fs.existsSync(normalized)
+  ) {
+    return normalized;
+  }
+
+  const slashPath = storedPath.replace(/\\/g, "/");
+  for (const folder of ["uploads", "renders"] as const) {
+    const marker = `/${folder}/`;
+    const idx = slashPath.lastIndexOf(marker);
+    if (idx !== -1) {
+      const rel = slashPath.slice(idx + marker.length).split("/").filter(Boolean);
+      const rebased = path.resolve(activeDataDir, folder, ...rel);
+      if (rebased.startsWith(activeDataDir + path.sep) && fs.existsSync(rebased)) {
+        return rebased;
+      }
+    }
+  }
+
+  if (fs.existsSync(normalized)) {
+    return normalized;
+  }
+
+  // Return rebased path if it falls under uploads/renders even when file doesn't exist yet
+  for (const folder of ["uploads", "renders"] as const) {
+    const marker = `/${folder}/`;
+    const idx = slashPath.lastIndexOf(marker);
+    if (idx !== -1) {
+      const rel = slashPath.slice(idx + marker.length).split("/").filter(Boolean);
+      const rebased = path.resolve(activeDataDir, folder, ...rel);
+      if (rebased.startsWith(activeDataDir + path.sep)) {
+        return rebased;
+      }
+    }
+  }
+
+  return normalized;
+}

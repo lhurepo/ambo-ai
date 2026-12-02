@@ -7,6 +7,7 @@ import { db, ensureDbInitialized } from "@/lib/db";
 import { sermons } from "@/lib/db/schema";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { startSermonPipeline } from "@/lib/jobs/pipeline";
+import { getUploadsDir } from "@/lib/paths";
 import { parseYoutubeVideoId } from "@/lib/youtube";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { isValidUuid, logAuditEvent, safeErrorResponse } from "@/lib/security";
@@ -84,7 +85,7 @@ export async function POST(req: Request) {
     }
 
     const sermonId = crypto.randomUUID();
-    const workDir = path.join(process.cwd(), "data", "uploads", sermonId);
+    const workDir = getUploadsDir(sermonId);
     fs.mkdirSync(workDir, { recursive: true });
 
     const userSettings = ensureUserAiSettings(user.id);

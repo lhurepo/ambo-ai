@@ -418,3 +418,25 @@ export interface AiSettingsPublic {
   themePreference: "light" | "dark" | "system";
   defaultSpeaker: string;
 }
+
+export const MAX_PROMPT_CHARS = 120_000;
+export const MAX_CUSTOM_INSTRUCTION_CHARS = 60_000;
+
+export interface SermonPdfState {
+  selected?: string[];
+  documentTitle?: string;
+  includeNoteLines?: boolean;
+  design?: Partial<PdfDesignSpec>;
+  customInstruction?: string;
+}
+
+export interface SermonWorkspaceState {
+  topTab?: string;
+  sermonSubTab?: string;
+  feedbackSubTab?: string;
+  discSubTab?: string;
+  socialSubTab?: string;
+  commSubTab?: string;
+  selectedClipId?: string | null;
+  lastPlaybackSec?: number;
+}

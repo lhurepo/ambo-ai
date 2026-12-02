@@ -3,13 +3,29 @@ import { spawn, spawnSync } from "child_process";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { db, ensureDbInitialized } from "../db";
 import { aiSettings, clips, sermonAssets, sermons } from "../db/schema";
 import { generateAllSermonResources } from "../ai/generators";
 import { getEffectiveGenerationPrompts } from "../ai/default-generation-prompts";
 import type { LlmConfig } from "../ai/provider";
-import { withLocalBinPath } from "../env-path";
+import {
+  getBundledBinDirs,
+  resolveFfmpegBin,
+  resolveFfprobeBin,
+  withLocalBinPath,
+} from "../env-path";
+import {
+  getAppRootDir,
+  getBrandGardenDir,
+  getFontsDir,
+  getPythonVenvBin,
+  getPythonVenvDir,
+  getPythonWorkerScriptsDir,
+  getRendersDir,
+  getUploadsDir,
+  resolveStoredDataFilePath,
+} from "../paths";
 import { decryptSecret, assertSafeDataPath } from "../security";
 import type { CaptionSettings, LlmProvider, TranscriptSegment } from "../types";
 import { DEFAULT_CAPTION_SETTINGS } from "../types";
@@ -17,6 +33,8 @@ import { DEFAULT_CAPTION_SETTINGS } from "../types";
 const globalForBus = globalThis as unknown as {
   __amboJobBus?: EventEmitter;
   __amboRunningJobs?: Set<string>;
+  __amboResumedOnce?: boolean;
+  __amboPythonSetupPromise?: Promise<string>;
 };
 
 export const jobBus = globalForBus.__amboJobBus || new EventEmitter();
@@ -26,24 +44,132 @@ globalForBus.__amboJobBus = jobBus;
 const runningJobs = globalForBus.__amboRunningJobs || new Set<string>();
 globalForBus.__amboRunningJobs = runningJobs;
 
-const VENV_PYTHON = path.join(process.cwd(), "python-worker", ".venv", "bin", "python");
-const TRANSCRIBE_SCRIPT = path.join(process.cwd(), "python-worker", "transcribe.py");
-const EXTRACT_SCRIPT = path.join(process.cwd(), "python-worker", "extract_doc.py");
-const RENDER_SCRIPT = path.join(process.cwd(), "python-worker", "render_clip.py");
-const YOUTUBE_SCRIPT = path.join(process.cwd(), "python-worker", "download_youtube.py");
-const FONTS_DIR = path.join(process.cwd(), "data", "fonts");
+function buildWorkerEnv(): NodeJS.ProcessEnv {
+  const base = withLocalBinPath();
+  const bundledDirs = getBundledBinDirs();
+  return {
+    ...base,
+    AMBO_BRAND_DIR: getBrandGardenDir(),
+    ...(bundledDirs[0] ? { AMBO_BIN_DIR: bundledDirs[0] } : {}),
+  };
+}
 
-function resolvePythonBin(): string {
-  const env = withLocalBinPath();
-  if (fs.existsSync(VENV_PYTHON)) {
-    const check = spawnSync(VENV_PYTHON, ["-c", "import sys"], { env, timeout: 3000 });
-    if (check.status === 0) return VENV_PYTHON;
+function getLegacyVenvBin(): string {
+  const root = getAppRootDir();
+  return process.platform === "win32"
+    ? path.join(root, "python-worker", ".venv", "Scripts", "python.exe")
+    : path.join(root, "python-worker", ".venv", "bin", "python");
+}
+
+function getSystemPythonCandidate(): string | null {
+  const env = buildWorkerEnv();
+  const candidates =
+    process.platform === "win32"
+      ? ["python", "python3", "py"]
+      : ["python3", "python", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"];
+  for (const cand of candidates) {
+    const res = spawnSync(cand, ["-c", "import sys; print(sys.version_info[0])"], {
+      env,
+      encoding: "utf8",
+      timeout: 4000,
+    });
+    if (res.status === 0 && (res.stdout || "").trim() === "3") {
+      return cand;
+    }
   }
-  for (const candidate of ["python3", "python"]) {
-    const check = spawnSync(candidate, ["-c", "import sys"], { env, timeout: 3000 });
-    if (check.status === 0) return candidate;
+  return null;
+}
+
+export function resolvePythonBin(requiredModule?: string): string {
+  const env = buildWorkerEnv();
+  const candidates = [
+    getPythonVenvBin(),
+    getLegacyVenvBin(),
+    ...(process.platform === "win32" ? ["python", "python3"] : ["python3", "python"]),
+  ];
+
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
+    if (path.isAbsolute(cand) && !fs.existsSync(cand)) continue;
+    const probeCode = requiredModule ? `import ${requiredModule}` : "import sys";
+    const check = spawnSync(cand, ["-c", probeCode], { env, timeout: 5000 });
+    if (check.status === 0) return cand;
   }
-  return VENV_PYTHON;
+
+  // Second pass without module check
+  for (const cand of candidates) {
+    if (path.isAbsolute(cand) && !fs.existsSync(cand)) continue;
+    const check = spawnSync(cand, ["-c", "import sys"], { env, timeout: 4000 });
+    if (check.status === 0) return cand;
+  }
+
+  return getPythonVenvBin();
+}
+
+export function isPythonModuleAvailable(moduleName: string): boolean {
+  const pyBin = resolvePythonBin(moduleName);
+  if (path.isAbsolute(pyBin) && !fs.existsSync(pyBin)) return false;
+  const check = spawnSync(pyBin, ["-c", `import ${moduleName}`], {
+    env: buildWorkerEnv(),
+    timeout: 6000,
+  });
+  return check.status === 0;
+}
+
+export async function ensurePythonWorkerEnv(
+  requiredModule?: string,
+  onStatus?: (msg: string) => void
+): Promise<string> {
+  if (requiredModule && isPythonModuleAvailable(requiredModule)) {
+    return resolvePythonBin(requiredModule);
+  }
+  if (!requiredModule && isPythonModuleAvailable("faster_whisper")) {
+    return resolvePythonBin("faster_whisper");
+  }
+
+  if (globalForBus.__amboPythonSetupPromise) {
+    return globalForBus.__amboPythonSetupPromise;
+  }
+
+  globalForBus.__amboPythonSetupPromise = (async () => {
+    const sysPy = getSystemPythonCandidate();
+    if (!sysPy) {
+      throw new Error(
+        "Python 3 was not found on this computer. Install Python 3 (e.g. brew install python) to run local transcription and video processing."
+      );
+    }
+
+    const scriptsDir = getPythonWorkerScriptsDir();
+    const reqPath = path.join(scriptsDir, "requirements.txt");
+    if (!fs.existsSync(reqPath)) {
+      throw new Error(`Python requirements file missing at ${reqPath}`);
+    }
+
+    const venvDir = getPythonVenvDir();
+    const venvPy = getPythonVenvBin();
+    const env = buildWorkerEnv();
+
+    onStatus?.("Preparing local Python transcription & video tools (one-time setup)...");
+
+    if (!fs.existsSync(venvPy)) {
+      fs.mkdirSync(path.dirname(venvDir), { recursive: true });
+      await runCommand(sysPy, ["-m", "venv", venvDir], env);
+    }
+
+    onStatus?.("Installing local AI transcription packages (faster-whisper, yt-dlp)...");
+    await runCommand(venvPy, ["-m", "pip", "install", "--upgrade", "pip"], env).catch(() => {});
+    await runCommand(venvPy, ["-m", "pip", "install", "-r", reqPath], env);
+
+    return venvPy;
+  })();
+
+  try {
+    return await globalForBus.__amboPythonSetupPromise;
+  } finally {
+    globalForBus.__amboPythonSetupPromise = undefined;
+  }
 }
 
 export function emitSermonEvent(sermonId: string, payload: Record<string, unknown>) {
@@ -88,10 +214,14 @@ function updateSermonProgress(
   });
 }
 
-function runCommand(cmd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+function runCommand(
+  cmd: string,
+  args: string[],
+  customEnv?: NodeJS.ProcessEnv
+): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
-      env: withLocalBinPath(),
+      env: customEnv || buildWorkerEnv(),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -107,7 +237,7 @@ function runCommand(cmd: string, args: string[]): Promise<{ stdout: string; stde
 }
 
 async function probeMedia(mediaPath: string): Promise<{ durationSec: number; isVideo: boolean }> {
-  const { stdout } = await runCommand("ffprobe", [
+  const { stdout } = await runCommand(resolveFfprobeBin(), [
     "-v",
     "error",
     "-show_entries",
@@ -128,25 +258,29 @@ export async function extractDocumentText(filePath: string): Promise<string> {
   if ([".txt", ".md", ".csv", ".tsv"].includes(ext)) {
     return fs.readFileSync(filePath, "utf8").replace(/\n{3,}/g, "\n\n").trim();
   }
+  const pyBin = await ensurePythonWorkerEnv(ext === ".pdf" ? "pypdf" : ext === ".docx" ? "docx" : undefined);
+  const extractScript = path.join(getPythonWorkerScriptsDir(), "extract_doc.py");
   const outJson = `${filePath}.extracted.json`;
-  await runCommand(resolvePythonBin(), [EXTRACT_SCRIPT, "--input", filePath, "--output", outJson]);
+  await runCommand(pyBin, [extractScript, "--input", filePath, "--output", outJson]);
   const data = JSON.parse(fs.readFileSync(outJson, "utf8"));
   fs.unlinkSync(outJson);
   return data.text || "";
 }
 
 function runWhisper(
+  pyBin: string,
   inputPath: string,
   modelSize: string,
   language: string,
   outJson: string,
   onProgress: (pct: number, msg: string) => void
 ): Promise<{ text: string; duration: number; segments: TranscriptSegment[] }> {
+  const transcribeScript = path.join(getPythonWorkerScriptsDir(), "transcribe.py");
   return new Promise((resolve, reject) => {
     const child = spawn(
-      resolvePythonBin(),
+      pyBin,
       [
-        TRANSCRIBE_SCRIPT,
+        transcribeScript,
         "--input",
         inputPath,
         "--model",
@@ -156,7 +290,7 @@ function runWhisper(
         "--output",
         outJson,
       ],
-      { env: withLocalBinPath(), stdio: ["ignore", "pipe", "pipe"] }
+      { env: buildWorkerEnv(), stdio: ["ignore", "pipe", "pipe"] }
     );
 
     let errBuf = "";
@@ -227,6 +361,7 @@ function getUserLlmConfig(userId: string): {
 }
 
 function runYoutubeDownload(
+  pyBin: string,
   youtubeUrl: string,
   outDir: string,
   metaOut: string,
@@ -238,11 +373,12 @@ function runYoutubeDownload(
   output_path: string;
   file_name: string;
 }> {
+  const youtubeScript = path.join(getPythonWorkerScriptsDir(), "download_youtube.py");
   return new Promise((resolve, reject) => {
     const child = spawn(
-      resolvePythonBin(),
-      [YOUTUBE_SCRIPT, "--url", youtubeUrl, "--out-dir", outDir, "--meta-out", metaOut],
-      { env: withLocalBinPath(), stdio: ["ignore", "pipe", "pipe"] }
+      pyBin,
+      [youtubeScript, "--url", youtubeUrl, "--out-dir", outDir, "--meta-out", metaOut],
+      { env: buildWorkerEnv(), stdio: ["ignore", "pipe", "pipe"] }
     );
     let stderr = "";
     let lineBuf = "";
@@ -274,6 +410,33 @@ function runYoutubeDownload(
   });
 }
 
+export function resumeInterruptedJobs() {
+  if (globalForBus.__amboResumedOnce) return;
+  globalForBus.__amboResumedOnce = true;
+
+  try {
+    ensureDbInitialized();
+    const now = Date.now();
+    // Reset any clips stuck in "rendering" from an unexpected shutdown
+    db.update(clips)
+      .set({ renderStatus: "pending", updatedAt: now })
+      .where(eq(clips.renderStatus, "rendering"))
+      .run();
+
+    const activeSermons = db
+      .select({ id: sermons.id })
+      .from(sermons)
+      .where(inArray(sermons.status, ["queued", "uploading", "transcribing", "generating", "processing_clips"]))
+      .all();
+
+    for (const s of activeSermons) {
+      startSermonPipeline(s.id);
+    }
+  } catch (err) {
+    console.warn("[Pipeline] Could not resume interrupted jobs:", err);
+  }
+}
+
 export function startSermonPipeline(sermonId: string) {
   ensureDbInitialized();
   if (runningJobs.has(sermonId)) return;
@@ -286,23 +449,36 @@ export function startSermonPipeline(sermonId: string) {
 
       const { llm, whisperModel, whisperLanguage, captionDefaults } = getUserLlmConfig(sermon.userId);
       const userPrompts = getEffectiveGenerationPrompts(sermon.userId);
-      const workDir = path.join(process.cwd(), "data", "uploads", sermonId);
+      const workDir = getUploadsDir(sermonId);
       fs.mkdirSync(workDir, { recursive: true });
 
       let segments: TranscriptSegment[] = [];
+      try {
+        segments = sermon.segmentsJson ? JSON.parse(sermon.segmentsJson) : [];
+      } catch {}
       let transcriptText = sermon.transcriptText || "";
       let manuscriptText = sermon.manuscriptText || "";
       let durationSec = sermon.durationSec || 0;
 
+      const resolvedMediaPath = resolveStoredDataFilePath(sermon.mediaPath);
+      const resolvedManuscriptPath = resolveStoredDataFilePath(sermon.manuscriptPath);
+
       // 0. Download YouTube media if requested and not yet on disk
-      if (sermon.youtubeUrl && (!sermon.mediaPath || !fs.existsSync(sermon.mediaPath))) {
+      if (sermon.youtubeUrl && (!resolvedMediaPath || !fs.existsSync(resolvedMediaPath))) {
         const metaOut = path.join(workDir, "youtube_meta.json");
         updateSermonProgress(sermonId, {
           status: "transcribing",
           progress: 3,
-          progressMessage: "Connecting to YouTube...",
+          progressMessage: "Preparing YouTube downloader...",
         });
-        const yt = await runYoutubeDownload(sermon.youtubeUrl, workDir, metaOut, (pct, msg) => {
+        const ytPy = await ensurePythonWorkerEnv("yt_dlp", (msg) => {
+          updateSermonProgress(sermonId, {
+            status: "transcribing",
+            progress: 3,
+            progressMessage: msg,
+          });
+        });
+        const yt = await runYoutubeDownload(ytPy, sermon.youtubeUrl, workDir, metaOut, (pct, msg) => {
           updateSermonProgress(sermonId, {
             status: "transcribing",
             progress: 3 + Math.round((pct / 100) * 11),
@@ -324,37 +500,40 @@ export function startSermonPipeline(sermonId: string) {
       }
 
       // 1. Extract manuscript if provided without text yet
-      if (sermon.manuscriptPath && !manuscriptText) {
+      const activeManuscriptPath = resolveStoredDataFilePath(sermon.manuscriptPath) || resolvedManuscriptPath;
+      if (activeManuscriptPath && fs.existsSync(activeManuscriptPath) && !manuscriptText) {
         updateSermonProgress(sermonId, {
           status: "transcribing",
           progress: 12,
           progressMessage: "Reading sermon manuscript...",
         });
-        manuscriptText = await extractDocumentText(sermon.manuscriptPath);
+        manuscriptText = await extractDocumentText(activeManuscriptPath);
         updateSermonProgress(sermonId, { manuscriptText });
       }
 
-      // 2. Process media if mediaPath exists
-      if (sermon.mediaPath && fs.existsSync(sermon.mediaPath)) {
+      // 2. Process media if mediaPath exists and transcript not yet saved
+      const activeMediaPath = resolveStoredDataFilePath(sermon.mediaPath);
+      if (activeMediaPath && fs.existsSync(activeMediaPath) && (!transcriptText || segments.length === 0)) {
         updateSermonProgress(sermonId, {
           status: "transcribing",
           progress: 15,
           progressMessage: "Analyzing media stream & extracting audio...",
         });
 
-        const probe = await probeMedia(sermon.mediaPath);
+        const ffmpegBin = resolveFfmpegBin();
+        const probe = await probeMedia(activeMediaPath);
         durationSec = probe.durationSec;
         const isVideo = probe.isVideo ? 1 : 0;
 
-        let thumbPath: string | null = sermon.thumbnailPath;
-        if (probe.isVideo && !thumbPath) {
+        let thumbPath: string | null = resolveStoredDataFilePath(sermon.thumbnailPath);
+        if (probe.isVideo && (!thumbPath || !fs.existsSync(thumbPath))) {
           thumbPath = path.join(workDir, "thumb.jpg");
-          await runCommand("ffmpeg", [
+          await runCommand(ffmpegBin, [
             "-y",
             "-ss",
             String(Math.min(3, Math.max(0, Math.floor(durationSec / 4)))),
             "-i",
-            sermon.mediaPath,
+            activeMediaPath,
             "-frames:v",
             "1",
             "-q:v",
@@ -367,10 +546,10 @@ export function startSermonPipeline(sermonId: string) {
 
         // Convert audio to clean 16kHz mono wav for fast, accurate faster-whisper processing
         const wavPath = path.join(workDir, "audio16k.wav");
-        await runCommand("ffmpeg", [
+        await runCommand(ffmpegBin, [
           "-y",
           "-i",
-          sermon.mediaPath,
+          activeMediaPath,
           "-vn",
           "-ac",
           "1",
@@ -381,6 +560,14 @@ export function startSermonPipeline(sermonId: string) {
           wavPath,
         ]);
 
+        const whisperPy = await ensurePythonWorkerEnv("faster_whisper", (msg) => {
+          updateSermonProgress(sermonId, {
+            status: "transcribing",
+            progress: 20,
+            progressMessage: msg,
+          });
+        });
+
         updateSermonProgress(sermonId, {
           durationSec,
           isVideo,
@@ -390,7 +577,7 @@ export function startSermonPipeline(sermonId: string) {
         });
 
         const whisperOut = path.join(workDir, "transcript.json");
-        const wRes = await runWhisper(wavPath, whisperModel, whisperLanguage, whisperOut, (pct, msg) => {
+        const wRes = await runWhisper(whisperPy, wavPath, whisperModel, whisperLanguage, whisperOut, (pct, msg) => {
           const mappedPct = 22 + Math.round((pct / 100) * 43);
           updateSermonProgress(sermonId, {
             status: "transcribing",
@@ -414,12 +601,13 @@ export function startSermonPipeline(sermonId: string) {
             progressMessage: "Tracking speaker framing for 9:16 clips...",
           });
           const trackOut = path.join(workDir, "face_track.json");
-          await runCommand(resolvePythonBin(), [
-            RENDER_SCRIPT,
+          const renderScript = path.join(getPythonWorkerScriptsDir(), "render_clip.py");
+          await runCommand(whisperPy, [
+            renderScript,
             "--mode",
             "track",
             "--input",
-            sermon.mediaPath,
+            activeMediaPath,
             "--output",
             trackOut,
           ]).catch(() => {});
@@ -436,7 +624,7 @@ export function startSermonPipeline(sermonId: string) {
         });
       }
 
-      // 3. Generate 20+ ministry resources + clip candidates
+      // 3. Generate ministry resources + clip candidates
       const sourceText = [transcriptText, manuscriptText].filter(Boolean).join("\n\n---\n\n");
       updateSermonProgress(sermonId, {
         status: "generating",
@@ -481,7 +669,7 @@ export function startSermonPipeline(sermonId: string) {
       }
 
       // 4. Create auto-curated clips if media exists and clips aren't created yet
-      if (sermon.mediaPath && generated.clips.length > 0) {
+      if (activeMediaPath && generated.clips.length > 0) {
         updateSermonProgress(sermonId, {
           status: "processing_clips",
           progress: 90,
@@ -539,7 +727,8 @@ export async function renderClipMp4(clipId: string): Promise<string> {
   if (!clip) throw new Error("Clip not found");
 
   const sermon = db.select().from(sermons).where(eq(sermons.id, clip.sermonId)).get();
-  if (!sermon || !sermon.mediaPath || !fs.existsSync(sermon.mediaPath)) {
+  const resolvedMedia = resolveStoredDataFilePath(sermon?.mediaPath);
+  if (!sermon || !resolvedMedia || !fs.existsSync(resolvedMedia)) {
     throw new Error("Source media file not found for this sermon");
   }
 
@@ -550,24 +739,26 @@ export async function renderClipMp4(clipId: string): Promise<string> {
   emitSermonEvent(sermon.id, { type: "clip", clipId, renderStatus: "rendering" });
 
   try {
-    const renderDir = path.join(process.cwd(), "data", "renders", sermon.id);
+    const renderDir = assertSafeDataPath(getRendersDir(sermon.id));
     fs.mkdirSync(renderDir, { recursive: true });
 
     const segments: TranscriptSegment[] = sermon.segmentsJson ? JSON.parse(sermon.segmentsJson) : [];
     const allWords = segments.flatMap((s) => s.words || []);
-    const wordsFile = path.join(renderDir, `${clipId}.words.json`);
-    const styleFile = path.join(renderDir, `${clipId}.style.json`);
-    const outFile = path.join(renderDir, `${clipId}.mp4`);
+    const wordsFile = assertSafeDataPath(path.join(renderDir, `${clipId}.words.json`));
+    const styleFile = assertSafeDataPath(path.join(renderDir, `${clipId}.style.json`));
+    const outFile = assertSafeDataPath(path.join(renderDir, `${clipId}.mp4`));
 
     fs.writeFileSync(wordsFile, JSON.stringify(allWords), "utf8");
     fs.writeFileSync(styleFile, clip.captionSettingsJson || JSON.stringify(DEFAULT_CAPTION_SETTINGS), "utf8");
 
+    const renderPy = await ensurePythonWorkerEnv("cv2");
+    const renderScript = path.join(getPythonWorkerScriptsDir(), "render_clip.py");
     const args = [
-      RENDER_SCRIPT,
+      renderScript,
       "--mode",
       "render",
       "--input",
-      sermon.mediaPath,
+      resolvedMedia,
       "--output",
       outFile,
       "--start-ms",
@@ -579,15 +770,15 @@ export async function renderClipMp4(clipId: string): Promise<string> {
       "--style-json",
       styleFile,
       "--fonts-dir",
-      FONTS_DIR,
+      getFontsDir(),
     ];
 
-    const trackPath = path.join(process.cwd(), "data", "uploads", sermon.id, "face_track.json");
+    const trackPath = path.join(getUploadsDir(sermon.id), "face_track.json");
     if (fs.existsSync(trackPath)) {
       args.push("--face-track-json", trackPath);
     }
 
-    await runCommand(resolvePythonBin(), args);
+    await runCommand(renderPy, args);
 
     db.update(clips)
       .set({
@@ -617,11 +808,12 @@ export async function renderClipThumbnailJpg(clipId: string): Promise<string> {
   if (!clip) throw new Error("Clip not found");
 
   const sermon = db.select().from(sermons).where(eq(sermons.id, clip.sermonId)).get();
-  if (!sermon || !sermon.mediaPath || !fs.existsSync(sermon.mediaPath)) {
+  const resolvedMedia = resolveStoredDataFilePath(sermon?.mediaPath);
+  if (!sermon || !resolvedMedia || !fs.existsSync(resolvedMedia)) {
     throw new Error("Source media file not found for this sermon");
   }
 
-  const renderDir = assertSafeDataPath(path.join(process.cwd(), "data", "renders", sermon.id));
+  const renderDir = assertSafeDataPath(getRendersDir(sermon.id));
   fs.mkdirSync(renderDir, { recursive: true });
 
   const styleFile = assertSafeDataPath(path.join(renderDir, `${clipId}.style.json`));
@@ -633,12 +825,14 @@ export async function renderClipThumbnailJpg(clipId: string): Promise<string> {
     "utf8"
   );
 
+  const renderPy = await ensurePythonWorkerEnv("cv2");
+  const renderScript = path.join(getPythonWorkerScriptsDir(), "render_clip.py");
   const args = [
-    RENDER_SCRIPT,
+    renderScript,
     "--mode",
     "thumbnail",
     "--input",
-    sermon.mediaPath,
+    resolvedMedia,
     "--output",
     outFile,
     "--start-ms",
@@ -648,23 +842,24 @@ export async function renderClipThumbnailJpg(clipId: string): Promise<string> {
     "--style-json",
     styleFile,
     "--fonts-dir",
-    FONTS_DIR,
+    getFontsDir(),
     "--title",
     clip.title || sermon.title,
   ];
 
-  const trackPath = path.join(process.cwd(), "data", "uploads", sermon.id, "face_track.json");
+  const trackPath = path.join(getUploadsDir(sermon.id), "face_track.json");
   if (fs.existsSync(trackPath)) {
     args.push("--face-track-json", trackPath);
   }
 
-  await runCommand(resolvePythonBin(), args);
+  await runCommand(renderPy, args);
   return outFile;
 }
 
 export async function ensureSermonMp3(sermonId: string, mediaPath: string): Promise<string> {
-  const safeMediaPath = assertSafeDataPath(mediaPath);
-  const workDir = assertSafeDataPath(path.join(process.cwd(), "data", "uploads", sermonId));
+  const resolvedMedia = resolveStoredDataFilePath(mediaPath) || mediaPath;
+  const safeMediaPath = assertSafeDataPath(resolvedMedia);
+  const workDir = assertSafeDataPath(getUploadsDir(sermonId));
   fs.mkdirSync(workDir, { recursive: true });
   const mp3Path = assertSafeDataPath(path.join(workDir, "sermon_spotify_192k.mp3"));
 
@@ -673,7 +868,7 @@ export async function ensureSermonMp3(sermonId: string, mediaPath: string): Prom
     !fs.existsSync(mp3Path) || fs.statSync(mp3Path).mtimeMs < mediaStat.mtimeMs;
 
   if (needEncode) {
-    await runCommand("ffmpeg", [
+    await runCommand(resolveFfmpegBin(), [
       "-y",
       "-i",
       safeMediaPath,

@@ -5,31 +5,77 @@ import path from "path";
 import fs from "fs";
 import * as schema from "./schema";
 import { BUILTIN_V2_PROMPTS } from "./seed-prompts";
-
-const DATA_DIR = path.join(process.cwd(), "data");
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-
-const DB_PATH = path.join(DATA_DIR, "amboai.db");
+import { getDataDir, migrateLegacyDataIfNeeded } from "../paths";
 
 type DrizzleDb = ReturnType<typeof drizzle<typeof schema>>;
 
 const globalForDb = globalThis as unknown as {
   __amboSqlite?: Database.Database;
+  __amboDbPath?: string;
   __amboDrizzle?: DrizzleDb;
   __amboInitialized?: boolean;
+  __amboShutdownRegistered?: boolean;
 };
 
+export function getActiveDbPath(): string {
+  const dataDir = getDataDir();
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  return path.join(dataDir, "amboai.db");
+}
+
+function registerProcessShutdownHooks() {
+  if (globalForDb.__amboShutdownRegistered) return;
+  globalForDb.__amboShutdownRegistered = true;
+
+  const cleanExit = () => {
+    try {
+      checkpointAndCloseDb();
+    } catch {}
+  };
+
+  process.once("beforeExit", cleanExit);
+  process.once("SIGTERM", () => {
+    cleanExit();
+    process.exit(0);
+  });
+  process.once("SIGINT", () => {
+    cleanExit();
+    process.exit(0);
+  });
+}
+
 export function getSqliteClient(): Database.Database {
-  if (globalForDb.__amboSqlite && globalForDb.__amboSqlite.open) {
+  migrateLegacyDataIfNeeded();
+  const dbPath = getActiveDbPath();
+
+  if (
+    globalForDb.__amboSqlite &&
+    globalForDb.__amboSqlite.open &&
+    globalForDb.__amboDbPath === dbPath
+  ) {
     return globalForDb.__amboSqlite;
   }
-  const sqlite = new Database(DB_PATH);
+
+  if (globalForDb.__amboSqlite && globalForDb.__amboSqlite.open) {
+    try {
+      globalForDb.__amboSqlite.pragma("wal_checkpoint(TRUNCATE)");
+    } catch {}
+    globalForDb.__amboSqlite.close();
+  }
+
+  const sqlite = new Database(dbPath);
   sqlite.pragma("journal_mode = WAL");
+  sqlite.pragma("synchronous = NORMAL");
   sqlite.pragma("foreign_keys = ON");
+  sqlite.pragma("busy_timeout = 5000");
+
   globalForDb.__amboSqlite = sqlite;
+  globalForDb.__amboDbPath = dbPath;
   globalForDb.__amboDrizzle = drizzle(sqlite, { schema });
+  globalForDb.__amboInitialized = false;
+  registerProcessShutdownHooks();
   return sqlite;
 }
 
@@ -49,8 +95,36 @@ export const db: DrizzleDb = new Proxy({} as DrizzleDb, {
   },
 });
 
+export function checkpointAndCloseDb(): void {
+  const sqlite = globalForDb.__amboSqlite;
+  if (sqlite && sqlite.open) {
+    try {
+      sqlite.pragma("wal_checkpoint(TRUNCATE)");
+    } catch {}
+    try {
+      sqlite.close();
+    } catch {}
+  }
+  globalForDb.__amboSqlite = undefined;
+  globalForDb.__amboDbPath = undefined;
+  globalForDb.__amboDrizzle = undefined;
+  globalForDb.__amboInitialized = false;
+}
+
+export function reloadDbForActivePath(): void {
+  checkpointAndCloseDb();
+  ensureDbInitialized();
+}
+
 export function ensureDbInitialized() {
-  if (globalForDb.__amboInitialized) return;
+  const targetPath = getActiveDbPath();
+  if (
+    globalForDb.__amboInitialized &&
+    globalForDb.__amboSqlite?.open &&
+    globalForDb.__amboDbPath === targetPath
+  ) {
+    return;
+  }
   const sqlite = getSqliteClient();
 
   sqlite.exec(`
@@ -116,6 +190,8 @@ export function ensureDbInitialized() {
       transcript_text TEXT,
       segments_json TEXT,
       face_track_json TEXT,
+      pdf_state_json TEXT NOT NULL DEFAULT '{}',
+      workspace_state_json TEXT NOT NULL DEFAULT '{}',
       clips_unseen INTEGER NOT NULL DEFAULT 1,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
@@ -193,6 +269,8 @@ export function ensureDbInitialized() {
     "ALTER TABLE sermons ADD COLUMN youtube_url TEXT;",
     "ALTER TABLE sermons ADD COLUMN series_name TEXT NOT NULL DEFAULT '';",
     "ALTER TABLE sermons ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';",
+    "ALTER TABLE sermons ADD COLUMN pdf_state_json TEXT NOT NULL DEFAULT '{}';",
+    "ALTER TABLE sermons ADD COLUMN workspace_state_json TEXT NOT NULL DEFAULT '{}';",
     "ALTER TABLE ai_settings ADD COLUMN pdf_export_dir TEXT NOT NULL DEFAULT '';",
     "ALTER TABLE ai_settings ADD COLUMN media_export_dir TEXT NOT NULL DEFAULT '';",
     "ALTER TABLE ai_settings ADD COLUMN export_mode TEXT NOT NULL DEFAULT 'browser';",
@@ -251,8 +329,10 @@ export async function restoreSqliteFromValidatedFile(
   validatedTempPath: string
 ): Promise<{ preRestoreBackupPath: string }> {
   ensureDbInitialized();
+  const dataDir = getDataDir();
+  const dbPath = getActiveDbPath();
   const currentSqlite = getSqliteClient();
-  const preRestoreBackupPath = path.join(DATA_DIR, "amboai.db.pre-restore.bak");
+  const preRestoreBackupPath = path.join(dataDir, "amboai.db.pre-restore.bak");
   await currentSqlite.backup(preRestoreBackupPath);
 
   try {
@@ -260,11 +340,12 @@ export async function restoreSqliteFromValidatedFile(
   } catch {}
   currentSqlite.close();
 
-  fs.rmSync(`${DB_PATH}-wal`, { force: true });
-  fs.rmSync(`${DB_PATH}-shm`, { force: true });
-  fs.copyFileSync(validatedTempPath, DB_PATH);
+  fs.rmSync(`${dbPath}-wal`, { force: true });
+  fs.rmSync(`${dbPath}-shm`, { force: true });
+  fs.copyFileSync(validatedTempPath, dbPath);
 
   globalForDb.__amboSqlite = undefined;
+  globalForDb.__amboDbPath = undefined;
   globalForDb.__amboDrizzle = undefined;
   globalForDb.__amboInitialized = false;
 

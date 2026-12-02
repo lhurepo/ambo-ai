@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Download, Loader2, RefreshCw, X } from "lucide-react";
+import { getDesktopApi, type DesktopUpdateStatusEvent } from "@/lib/desktop";
 
 interface UpdateStatusPayload {
   gitAvailable: boolean;
@@ -26,7 +27,13 @@ interface UpdateAppModalProps {
 }
 
 export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModalProps) {
+  const [desktopMode, setDesktopMode] = useState(false);
   const [checking, setChecking] = useState(true);
+
+  // Desktop GitHub Releases state
+  const [desktopState, setDesktopState] = useState<DesktopUpdateStatusEvent | null>(null);
+
+  // Legacy Git web-mode state
   const [info, setInfo] = useState<UpdateStatusPayload | null>(null);
   const [updating, setUpdating] = useState(false);
   const [progressStep, setProgressStep] = useState("");
@@ -37,6 +44,25 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
     async (fresh = true) => {
       setChecking(true);
       setErrorMsg(null);
+      const desktop = getDesktopApi();
+      if (desktop) {
+        setDesktopMode(true);
+        try {
+          const res = await desktop.checkForUpdates();
+          setDesktopState(res);
+          onStatusChecked?.(res.state === "available" ? 1 : 0);
+          if (res.state === "error" && res.error) {
+            setErrorMsg(res.error);
+          }
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : "Could not check GitHub Releases.");
+        } finally {
+          setChecking(false);
+        }
+        return;
+      }
+
+      setDesktopMode(false);
       try {
         const res = await fetch(`/api/system/update${fresh ? "?fresh=1" : ""}`);
         const data = (await res.json()) as UpdateStatusPayload & { error?: string };
@@ -53,6 +79,31 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
   );
 
   useEffect(() => {
+    const desktop = getDesktopApi();
+    if (!desktop) return;
+    setDesktopMode(true);
+    const unsub = desktop.onUpdateState((ev) => {
+      setDesktopState(ev);
+      if (ev.state === "available" || ev.state === "downloaded") {
+        onStatusChecked?.(1);
+      } else if (ev.state === "up-to-date") {
+        onStatusChecked?.(0);
+      }
+      if (ev.state === "downloading" || ev.state === "installing") {
+        setUpdating(true);
+        if (ev.message) setProgressStep(ev.message);
+      } else if (ev.state === "downloaded") {
+        setUpdating(false);
+        setDoneMessage(ev.message || "Update downloaded — restarting...");
+      } else if (ev.state === "error") {
+        setUpdating(false);
+        setErrorMsg(ev.error || "Update failed.");
+      }
+    });
+    return unsub;
+  }, [onStatusChecked]);
+
+  useEffect(() => {
     if (!open) return;
     setDoneMessage(null);
     setErrorMsg(null);
@@ -61,7 +112,29 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
 
   if (!open) return null;
 
-  const handleStartUpdate = async () => {
+  const handleStartDesktopUpdate = async () => {
+    const desktop = getDesktopApi();
+    if (!desktop) return;
+    setUpdating(true);
+    setErrorMsg(null);
+    setDoneMessage(null);
+    setProgressStep("Downloading update from GitHub Releases...");
+    try {
+      const res = await desktop.downloadAndInstallUpdate();
+      if (!res.ok) {
+        throw new Error(res.error || "Update could not complete.");
+      }
+      if (res.openedExternal) {
+        setUpdating(false);
+        onClose();
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Update failed.");
+      setUpdating(false);
+    }
+  };
+
+  const handleStartGitUpdate = async () => {
     setUpdating(true);
     setErrorMsg(null);
     setDoneMessage(null);
@@ -134,6 +207,10 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
     }
   };
 
+  const hasDesktopUpdate = desktopMode && desktopState?.state === "available";
+  const hasGitUpdate = !desktopMode && Boolean(info?.gitAvailable && info.behindCount > 0);
+  const pct = desktopState?.percent ?? 0;
+
   return (
     <div
       className="fixed inset-0 z-[90] flex items-center justify-center bg-black/35 p-4"
@@ -145,7 +222,7 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
       }}
     >
       <div
-        className="w-full max-w-[460px] rounded-2xl border border-[#E5EAEF] bg-white p-6 shadow-md"
+        className="w-full max-w-[480px] rounded-2xl border border-[#E5EAEF] bg-white p-6 shadow-md"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4 border-b border-[#EDF1F4] pb-4">
@@ -161,9 +238,11 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
                 Update Ambo AI
               </h2>
               <p className="text-xs text-[#4E6470]">
-                {info?.currentCommit
-                  ? `Installed version: ${info.currentCommit}`
-                  : "Check GitHub for the latest fixes and features"}
+                {desktopMode && desktopState?.version
+                  ? `Installed version: v${desktopState.version}`
+                  : info?.currentCommit
+                    ? `Installed version: ${info.currentCommit}`
+                    : "Check GitHub Releases for the latest fixes and features"}
               </p>
             </div>
           </div>
@@ -182,20 +261,31 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
           {checking ? (
             <div className="flex items-center gap-2.5 py-6 text-xs text-[#4E6470]">
               <Loader2 className="h-4 w-4 animate-spin text-[#002A3C]" aria-hidden="true" />
-              Checking GitHub for new updates...
+              Checking GitHub Releases for new updates...
             </div>
           ) : updating ? (
             <div className="space-y-3 rounded-xl border border-[#E5EAEF] bg-[#FAFBFD] p-4">
-              <div className="flex items-center gap-2.5 text-xs font-medium text-[#0D1F28]">
-                {doneMessage ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-[#1D3519]" aria-hidden="true" />
-                ) : (
-                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#002A3C]" aria-hidden="true" />
-                )}
-                <span>{doneMessage || progressStep || "Updating Ambo AI..."}</span>
+              <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#0D1F28]">
+                <span className="inline-flex items-center gap-2">
+                  {doneMessage ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-[#1D3519]" aria-hidden="true" />
+                  ) : (
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#002A3C]" aria-hidden="true" />
+                  )}
+                  <span>{doneMessage || progressStep || "Updating Ambo AI..."}</span>
+                </span>
+                {desktopMode && pct > 0 && <span className="font-mono text-[#4E6470]">{pct}%</span>}
               </div>
+              {desktopMode && pct > 0 && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E5EAEF]">
+                  <div
+                    className="h-full rounded-full bg-[#1D3519] transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.max(4, pct))}%` }}
+                  />
+                </div>
+              )}
               <p className="text-[11px] text-[#4E6470]">
-                Please keep this tab open — Ambo AI will refresh automatically as soon as the update finishes.
+                All sermons, videos, clips, custom prompts, and settings stay untouched in your local data folder.
               </p>
             </div>
           ) : errorMsg ? (
@@ -203,24 +293,44 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
               <span>{errorMsg}</span>
             </div>
+          ) : desktopMode ? (
+            hasDesktopUpdate ? (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-[#D5E1E6] bg-[#F4F2E6]/60 p-4">
+                  <p className="text-xs font-semibold text-[#1D3519]">
+                    Ambo AI v{desktopState?.latestVersion} is available!
+                  </p>
+                  {desktopState?.releaseNotes && (
+                    <p className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-[#0D1F28]">
+                      {desktopState.releaseNotes}
+                    </p>
+                  )}
+                </div>
+                <p className="text-xs text-[#4E6470]">
+                  Your sermons, videos, clips, and custom prompts remain completely safe during updates.
+                </p>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2.5 rounded-xl border border-[#D5E1E6] bg-[#F4F2E6]/50 p-4 text-xs font-medium text-[#1D3519]">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#1D3519]" aria-hidden="true" />
+                <span>{desktopState?.message || "Ambo AI is up to date!"}</span>
+              </div>
+            )
           ) : !info?.gitAvailable ? (
             <div className="space-y-2 rounded-xl border border-[#E5EAEF] bg-[#FAFBFD] p-4 text-xs text-[#4E6470]">
-              <p className="font-semibold text-[#0D1F28]">Automatic updates are not linked yet</p>
+              <p className="font-semibold text-[#0D1F28]">Running in local web dev mode</p>
               <p>
-                This copy wasn&apos;t downloaded with <code className="rounded bg-white px-1 py-0.5">git clone</code>. To enable 1-click updates, download it with:
+                Open the packaged Ambo AI desktop app for automatic GitHub Releases updates, or pull updates with git.
               </p>
-              <pre className="overflow-x-auto rounded-lg border border-[#E5EAEF] bg-white p-2.5 text-[11px] text-[#0D1F28]">
-                git clone https://github.com/lhurepo/ambo-ai.git ~/ambo-ai
-              </pre>
             </div>
-          ) : info.behindCount > 0 ? (
+          ) : hasGitUpdate ? (
             <div className="space-y-3">
               <div className="rounded-xl border border-[#D5E1E6] bg-[#F4F2E6]/60 p-4">
                 <p className="text-xs font-semibold text-[#1D3519]">
-                  New update available ({info.behindCount}{" "}
-                  {info.behindCount === 1 ? "update" : "updates"} ready)
+                  New update available ({info?.behindCount}{" "}
+                  {info?.behindCount === 1 ? "update" : "updates"} ready)
                 </p>
-                {info.pendingChanges.length > 0 && (
+                {info?.pendingChanges && info.pendingChanges.length > 0 && (
                   <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-[#0D1F28]">
                     {info.pendingChanges.map((msg, i) => (
                       <li key={i}>{msg}</li>
@@ -242,7 +352,7 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
 
         {!updating && (
           <div className="mt-6 flex items-center justify-end gap-2">
-            {!checking && info?.gitAvailable && (
+            {!checking && (desktopMode || info?.gitAvailable) && (
               <button
                 type="button"
                 onClick={() => void checkUpdates(true)}
@@ -251,14 +361,16 @@ export function UpdateAppModal({ open, onClose, onStatusChecked }: UpdateAppModa
                 Check again
               </button>
             )}
-            {!checking && info?.gitAvailable && info.behindCount > 0 ? (
+            {!checking && (hasDesktopUpdate || hasGitUpdate) ? (
               <button
                 type="button"
-                onClick={handleStartUpdate}
+                onClick={desktopMode ? handleStartDesktopUpdate : handleStartGitUpdate}
                 className="inline-flex items-center gap-1.5 rounded-full bg-[#1D3519] px-5 py-2 text-xs font-medium text-white hover:bg-[#274622]"
               >
                 <Download className="h-3.5 w-3.5 text-[#BDD630]" aria-hidden="true" />
-                Update &amp; restart now
+                {desktopMode && desktopState?.canAutoInstall === false
+                  ? "Download Release"
+                  : "Update & restart now"}
               </button>
             ) : (
               <button

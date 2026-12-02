@@ -6,8 +6,9 @@ import { spawnSync } from "child_process";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
-import { withLocalBinPath } from "@/lib/env-path";
+import { resolveFfmpegBin, withLocalBinPath } from "@/lib/env-path";
 import { startSermonPipeline } from "@/lib/jobs/pipeline";
+import { getUploadsDir } from "@/lib/paths";
 import { safeErrorResponse } from "@/lib/security";
 
 export async function POST() {
@@ -17,7 +18,7 @@ export async function POST() {
     ensureDbInitialized();
 
     const sermonId = crypto.randomUUID();
-    const workDir = path.join(process.cwd(), "data", "uploads", sermonId);
+    const workDir = getUploadsDir(sermonId);
     fs.mkdirSync(workDir, { recursive: true });
 
     const speechPath = path.join(workDir, "sample_speech.txt");
@@ -40,7 +41,8 @@ export async function POST() {
     );
 
     const env = withLocalBinPath();
-    const filtersProbe = spawnSync("ffmpeg", ["-filters", "-hide_banner"], {
+    const ffmpegBin = resolveFfmpegBin();
+    const filtersProbe = spawnSync(ffmpegBin, ["-filters", "-hide_banner"], {
       env,
       encoding: "utf8",
     });
@@ -109,7 +111,7 @@ export async function POST() {
         mediaPath
       );
 
-      const ff = spawnSync("ffmpeg", ffArgs, { env, encoding: "utf8" });
+      const ff = spawnSync(ffmpegBin, ffArgs, { env, encoding: "utf8" });
       mediaCreated = ff.status === 0 && fs.existsSync(mediaPath);
       if (fs.existsSync(macAudioPath)) {
         fs.rmSync(macAudioPath, { force: true });

@@ -20,13 +20,17 @@ import {
   revealPathInFinder,
   saveBlobWithMode,
 } from "@/lib/client-download";
+import { countWords } from "@/lib/desktop";
 import {
   DEFAULT_PDF_DESIGN,
+  MAX_CUSTOM_INSTRUCTION_CHARS,
+  MAX_PROMPT_CHARS,
   PDF_COLOR_THEMES,
   type PdfDensity,
   type PdfDesignSpec,
   type PdfFontPairing,
   type PdfHeaderStyle,
+  type SermonPdfState,
 } from "@/lib/types";
 
 interface GardenPdfModalProps {
@@ -34,6 +38,8 @@ interface GardenPdfModalProps {
   sermonId: string;
   sermonTitle: string;
   defaultQrUrl?: string;
+  initialPdfState?: SermonPdfState;
+  onPdfStateSaved?: (next: SermonPdfState) => void;
   assets: Record<string, string>;
   onClose: () => void;
 }
@@ -65,6 +71,8 @@ export function GardenPdfModal({
   sermonId,
   sermonTitle,
   defaultQrUrl = "",
+  initialPdfState,
+  onPdfStateSaved,
   assets,
   onClose,
 }: GardenPdfModalProps) {
@@ -83,10 +91,17 @@ export function GardenPdfModal({
   const [customInstruction, setCustomInstruction] = useState("");
   const [activeProvider, setActiveProvider] = useState("offline");
   const [savingPrompt, setSavingPrompt] = useState(false);
+  const [savingDefaultStyle, setSavingDefaultStyle] = useState(false);
+  const [stateSaveLabel, setStateSaveLabel] = useState<"" | "saving" | "saved">("");
   const [exporting, setExporting] = useState<"handout" | "key" | null>(null);
   const [savedNotice, setSavedNotice] = useState<{ savedPath: string; displayPath: string } | null>(
     null
   );
+  const hydratedRef = useRef(false);
+  const promptDirtyRef = useRef(false);
+  const lastSavedPromptRef = useRef("");
+  const pdfPromptRef = useRef(pdfPrompt);
+  pdfPromptRef.current = pdfPrompt;
 
   // Live PDF preview state
   const [previewAnswerKey, setPreviewAnswerKey] = useState(false);
@@ -97,17 +112,22 @@ export function GardenPdfModal({
   const prevUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      hydratedRef.current = false;
+      return;
+    }
     setSavedNotice(null);
+    setStateSaveLabel("");
     Promise.all([
       fetch("/api/settings/ai").then((r) => (r.ok ? r.json() : null)),
       fetch("/api/prompts/generation").then((r) => (r.ok ? r.json() : null)),
     ])
       .then(([sData, pData]) => {
+        let baseDesign = DEFAULT_PDF_DESIGN;
         if (sData?.settings) {
           setActiveProvider(sData.settings.llmProvider || "offline");
           if (sData.settings.defaultPdfDesign) {
-            const loaded = {
+            baseDesign = {
               ...DEFAULT_PDF_DESIGN,
               ...sData.settings.defaultPdfDesign,
               palette: {
@@ -115,23 +135,138 @@ export function GardenPdfModal({
                 ...(sData.settings.defaultPdfDesign.palette || {}),
               },
             };
-            if (!loaded.qrUrl && defaultQrUrl) {
-              loaded.qrUrl = defaultQrUrl;
-            }
-            setDesign(loaded);
-          } else if (defaultQrUrl) {
-            setDesign((d) => ({ ...d, qrUrl: d.qrUrl || defaultQrUrl }));
           }
         }
+        const saved = initialPdfState || {};
+        if (Array.isArray(saved.selected) && saved.selected.length > 0) {
+          setSelected(saved.selected);
+        }
+        if (typeof saved.documentTitle === "string" && saved.documentTitle.trim()) {
+          setDocTitle(saved.documentTitle);
+        }
+        if (typeof saved.includeNoteLines === "boolean") {
+          setIncludeNoteLines(saved.includeNoteLines);
+        }
+        if (typeof saved.customInstruction === "string") {
+          setCustomInstruction(saved.customInstruction);
+        }
+
+        const mergedDesign: PdfDesignSpec = {
+          ...baseDesign,
+          ...(saved.design || {}),
+          palette: {
+            ...baseDesign.palette,
+            ...(saved.design?.palette || {}),
+          },
+        };
+        if (!mergedDesign.qrUrl && defaultQrUrl) {
+          mergedDesign.qrUrl = defaultQrUrl;
+        }
+        setDesign(mergedDesign);
+
         const found = (pData?.prompts || []).find(
           (p: { key: string; promptText?: string }) => p.key === "pdf_design"
         );
         if (found?.promptText) {
           setPdfPrompt(found.promptText);
+          lastSavedPromptRef.current = found.promptText;
+          promptDirtyRef.current = false;
         }
+        hydratedRef.current = true;
       })
-      .catch(() => {});
-  }, [open, defaultQrUrl]);
+      .catch(() => {
+        hydratedRef.current = true;
+      });
+  }, [open, defaultQrUrl, initialPdfState]);
+
+  const buildPdfStatePayload = useCallback(
+    (): SermonPdfState => ({
+      selected,
+      documentTitle: docTitle,
+      includeNoteLines,
+      design,
+      customInstruction,
+    }),
+    [selected, docTitle, includeNoteLines, design, customInstruction]
+  );
+  const pdfStateRef = useRef<SermonPdfState>({});
+  pdfStateRef.current = buildPdfStatePayload();
+
+  const persistPdfState = useCallback(
+    async (stateToSave: SermonPdfState, keepalive = false) => {
+      setStateSaveLabel("saving");
+      try {
+        const res = await fetch(`/api/sermons/${sermonId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          keepalive,
+          body: JSON.stringify({ pdfState: stateToSave }),
+        });
+        if (res.ok) {
+          setStateSaveLabel("saved");
+          onPdfStateSaved?.(stateToSave);
+        }
+      } catch {}
+    },
+    [sermonId, onPdfStateSaved]
+  );
+
+  const persistPdfPrompt = useCallback(async (text: string, keepalive = false) => {
+    const trimmed = text.trim();
+    if (!trimmed || trimmed === lastSavedPromptRef.current.trim()) {
+      promptDirtyRef.current = false;
+      return;
+    }
+    try {
+      const res = await fetch("/api/prompts/generation", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        keepalive,
+        body: JSON.stringify({ assetType: "pdf_design", promptText: trimmed }),
+      });
+      if (res.ok) {
+        lastSavedPromptRef.current = trimmed;
+        promptDirtyRef.current = false;
+        setStateSaveLabel("saved");
+      }
+    } catch {}
+  }, []);
+
+  // Auto-save per-sermon PDF Studio choices
+  useEffect(() => {
+    if (!open || !hydratedRef.current) return;
+    const timer = setTimeout(() => {
+      void persistPdfState(pdfStateRef.current, false);
+    }, 550);
+    return () => clearTimeout(timer);
+  }, [open, selected, docTitle, includeNoteLines, design, customInstruction, persistPdfState]);
+
+  // Auto-save PDF Design Prompt edits
+  useEffect(() => {
+    if (!open || !hydratedRef.current || !promptDirtyRef.current) return;
+    const timer = setTimeout(() => {
+      void persistPdfPrompt(pdfPromptRef.current, false);
+    }, 750);
+    return () => clearTimeout(timer);
+  }, [open, pdfPrompt, persistPdfPrompt]);
+
+  // Flush pending PDF state / prompt on window close
+  useEffect(() => {
+    if (!open) return;
+    const flush = () => {
+      if (hydratedRef.current) {
+        void persistPdfState(pdfStateRef.current, true);
+      }
+      if (promptDirtyRef.current && pdfPromptRef.current.trim()) {
+        void persistPdfPrompt(pdfPromptRef.current, true);
+      }
+    };
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      flush();
+    };
+  }, [open, persistPdfState, persistPdfPrompt]);
 
   const buildSelectedSections = useCallback(
     () =>
@@ -240,11 +375,31 @@ export function GardenPdfModal({
         body: JSON.stringify({ assetType: "pdf_design", promptText: pdfPrompt.trim() }),
       });
       if (!res.ok) throw new Error("Could not save PDF prompt.");
+      lastSavedPromptRef.current = pdfPrompt.trim();
+      promptDirtyRef.current = false;
+      setStateSaveLabel("saved");
       success("Default PDF design prompt saved.");
     } catch (err) {
       toastError(err instanceof Error ? err.message : "Save failed.");
     } finally {
       setSavingPrompt(false);
+    }
+  };
+
+  const handleSaveDefaultStyle = async () => {
+    setSavingDefaultStyle(true);
+    try {
+      const res = await fetch("/api/settings/ai", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ defaultPdfDesign: design }),
+      });
+      if (!res.ok) throw new Error("Could not save default PDF style.");
+      success("Saved current PDF style as your church default.");
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not save style.");
+    } finally {
+      setSavingDefaultStyle(false);
     }
   };
 
@@ -658,6 +813,18 @@ export function GardenPdfModal({
                       </label>
                     ))}
                   </div>
+
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      disabled={savingDefaultStyle}
+                      onClick={() => void handleSaveDefaultStyle()}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white py-2 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-60"
+                    >
+                      <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                      {savingDefaultStyle ? "Saving style..." : "Save style as church default"}
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -704,12 +871,25 @@ export function GardenPdfModal({
                     </div>
                     <textarea
                       id="pdf-ai-prompt"
-                      rows={5}
+                      rows={7}
+                      maxLength={MAX_PROMPT_CHARS}
                       value={pdfPrompt}
-                      onChange={(e) => setPdfPrompt(e.target.value)}
+                      onChange={(e) => {
+                        setPdfPrompt(e.target.value);
+                        promptDirtyRef.current = true;
+                      }}
+                      onBlur={() => {
+                        if (promptDirtyRef.current) {
+                          void persistPdfPrompt(pdfPromptRef.current, false);
+                        }
+                      }}
                       placeholder="Describe how you want Claude / your AI to format and design the PDF..."
                       className="w-full rounded-xl border border-transparent bg-[#F3F5F7] p-3 text-xs leading-relaxed text-[#0D1F28] focus:border-[#D5E1E6] focus:bg-white focus:outline-none"
                     />
+                    <p className="mt-1 text-[11px] text-[#70848F]">
+                      {countWords(pdfPrompt).toLocaleString()} words · {pdfPrompt.length.toLocaleString()} /{" "}
+                      {MAX_PROMPT_CHARS.toLocaleString()} chars (auto-saves)
+                    </p>
                   </div>
 
                   <div>
@@ -719,13 +899,14 @@ export function GardenPdfModal({
                     >
                       Quick one-time tweak for this PDF (optional)
                     </label>
-                    <input
+                    <textarea
                       id="pdf-one-off-tweak"
-                      type="text"
+                      rows={2}
+                      maxLength={MAX_CUSTOM_INSTRUCTION_CHARS}
                       value={customInstruction}
                       onChange={(e) => setCustomInstruction(e.target.value)}
                       placeholder="e.g. Use minimal ink-saver header and add a closing prayer callout box"
-                      className="w-full rounded-xl border border-transparent bg-[#F3F5F7] px-3.5 py-2 text-xs text-[#0D1F28] placeholder-[#70848F] focus:border-[#D5E1E6] focus:bg-white focus:outline-none"
+                      className="w-full rounded-xl border border-transparent bg-[#F3F5F7] px-3.5 py-2 text-xs leading-relaxed text-[#0D1F28] placeholder-[#70848F] focus:border-[#D5E1E6] focus:bg-white focus:outline-none"
                     />
                   </div>
 
@@ -831,7 +1012,15 @@ export function GardenPdfModal({
           </div>
         )}
 
-        <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-[#EDF1F4] pt-4">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#EDF1F4] pt-4">
+          <span className="text-[11px] text-[#70848F]">
+            {stateSaveLabel === "saving"
+              ? "Saving PDF settings..."
+              : stateSaveLabel === "saved"
+                ? "PDF settings saved locally ✓"
+                : "Changes save automatically"}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onClose}
@@ -873,6 +1062,7 @@ export function GardenPdfModal({
                 ? "Design & Export PDF"
                 : "Export Garden PDF"}
           </button>
+          </div>
         </div>
       </div>
     </div>

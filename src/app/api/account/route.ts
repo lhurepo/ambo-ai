@@ -15,6 +15,7 @@ import {
   users,
 } from "@/lib/db/schema";
 import { clearSessionCookie, getCurrentUser, hashPassword, verifyPassword } from "@/lib/auth";
+import { getRendersDir, getUploadsDir } from "@/lib/paths";
 import { assertSafeDataPath, logAuditEvent, safeErrorResponse, validateExternalBaseUrl } from "@/lib/security";
 
 export async function GET() {
@@ -113,11 +114,11 @@ export async function DELETE() {
       db.delete(sermonAssets).where(eq(sermonAssets.sermonId, s.id)).run();
       db.delete(chatMessages).where(eq(chatMessages.sermonId, s.id)).run();
       try {
-        fs.rmSync(assertSafeDataPath(path.join(process.cwd(), "data", "uploads", s.id)), {
+        fs.rmSync(assertSafeDataPath(getUploadsDir(s.id)), {
           recursive: true,
           force: true,
         });
-        fs.rmSync(assertSafeDataPath(path.join(process.cwd(), "data", "renders", s.id)), {
+        fs.rmSync(assertSafeDataPath(getRendersDir(s.id)), {
           recursive: true,
           force: true,
         });

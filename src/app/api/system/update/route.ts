@@ -4,6 +4,7 @@ import fs from "fs";
 import path from "path";
 import { getCurrentUser } from "@/lib/auth";
 import { withLocalBinPath } from "@/lib/env-path";
+import { getAppRootDir, getDataDir } from "@/lib/paths";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { safeErrorResponse } from "@/lib/security";
 
@@ -15,8 +16,8 @@ interface UpdateStatusFile {
   updatedAt: number;
 }
 
-const STATUS_PATH = path.join(process.cwd(), "data", "update-status.json");
-const UPDATE_SCRIPT = path.join(process.cwd(), "scripts", "update-app.sh");
+const STATUS_PATH = path.join(getDataDir(), "update-status.json");
+const UPDATE_SCRIPT = path.join(getAppRootDir(), "scripts", "update-app.sh");
 
 const globalForUpdateCache = globalThis as unknown as {
   __amboUpdateCache?: {
@@ -34,7 +35,7 @@ const globalForUpdateCache = globalThis as unknown as {
 
 function runGit(args: string[], timeout = 6000): string {
   return execFileSync("git", args, {
-    cwd: process.cwd(),
+    cwd: getAppRootDir(),
     env: { ...withLocalBinPath(), GIT_TERMINAL_PROMPT: "0" },
     encoding: "utf8",
     timeout,
@@ -59,7 +60,7 @@ function readStatusFile(includeFinished: boolean): UpdateStatusFile | null {
 }
 
 function hasGitRepo(): boolean {
-  return fs.existsSync(path.join(process.cwd(), ".git"));
+  return fs.existsSync(path.join(getAppRootDir(), ".git"));
 }
 
 export async function GET(req: Request) {
@@ -203,7 +204,7 @@ export async function POST(req: Request) {
     globalForUpdateCache.__amboUpdateCache = undefined;
 
     const child = spawn("bash", [UPDATE_SCRIPT], {
-      cwd: process.cwd(),
+      cwd: getAppRootDir(),
       detached: true,
       stdio: "ignore",
       env: { ...withLocalBinPath(), GIT_TERMINAL_PROMPT: "0" },

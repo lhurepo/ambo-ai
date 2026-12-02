@@ -5,6 +5,8 @@ import { ChevronDown, ChevronUp, Loader2, Send, Trash2 } from "lucide-react";
 import { MarkdownView } from "@/components/ui/MarkdownView";
 import { ConfirmModal } from "@/components/ui/ConfirmModal";
 import { useToast } from "@/components/ui/ToastProvider";
+import { countWords } from "@/lib/desktop";
+import { MAX_PROMPT_CHARS } from "@/lib/types";
 
 interface ChatMessage {
   id: string;
@@ -36,10 +38,25 @@ export function SermonChatPanel({ sermonId, initialMessages }: SermonChatPanelPr
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+  const draftKey = `ambo:chat-draft:${sermonId}`;
 
   useEffect(() => {
     setMessages(initialMessages);
   }, [initialMessages]);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(draftKey);
+      if (saved) setInput(saved);
+    } catch {}
+  }, [draftKey]);
+
+  useEffect(() => {
+    try {
+      if (input) localStorage.setItem(draftKey, input);
+      else localStorage.removeItem(draftKey);
+    } catch {}
+  }, [draftKey, input]);
 
   useEffect(() => {
     fetch("/api/prompts")
@@ -62,6 +79,9 @@ export function SermonChatPanel({ sermonId, initialMessages }: SermonChatPanelPr
     if (!msg || streaming) return;
 
     setInput("");
+    try {
+      localStorage.removeItem(draftKey);
+    } catch {}
     setDrawerOpen(false);
     const userMsg: ChatMessage = { id: `u-${Date.now()}`, role: "user", content: msg };
     const assistantId = `a-${Date.now()}`;
@@ -188,7 +208,7 @@ export function SermonChatPanel({ sermonId, initialMessages }: SermonChatPanelPr
                   </span>
                 )
               ) : (
-                <p className="text-xs">{m.content}</p>
+                <p className="whitespace-pre-wrap text-xs">{m.content}</p>
               )}
             </div>
           ))
@@ -233,9 +253,9 @@ export function SermonChatPanel({ sermonId, initialMessages }: SermonChatPanelPr
                   key={p.id}
                   type="button"
                   onClick={() => setInput(p.body)}
-                  className="block w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-[#0D1F28] transition hover:bg-white"
+                  className="line-clamp-2 block w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-[#0D1F28] transition hover:bg-white"
                 >
-                  {p.body}
+                  {p.title || p.body}
                 </button>
               ))
             )}
@@ -248,28 +268,43 @@ export function SermonChatPanel({ sermonId, initialMessages }: SermonChatPanelPr
           e.preventDefault();
           sendMessage();
         }}
-        className="flex items-center gap-2 border-t border-[#EDF1F4] p-3"
+        className="border-t border-[#EDF1F4] p-3"
       >
-        <input
-          type="text"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask anything about your sermon..."
-          aria-label="Ask anything about your sermon"
-          className="flex-1 rounded-full border border-transparent bg-[#F3F5F7] px-4 py-2 text-xs text-[#0D1F28] placeholder-[#70848F] focus:border-[#D5E1E6] focus:bg-white focus:outline-none"
-        />
-        <button
-          type="submit"
-          disabled={streaming || !input.trim()}
-          aria-label="Send message"
-          className="flex h-8 w-8 items-center justify-center rounded-full bg-[#002A3C] text-white transition hover:bg-[#0B435B] disabled:opacity-45"
-        >
-          {streaming ? (
-            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-          ) : (
-            <Send className="h-3.5 w-3.5" aria-hidden="true" />
-          )}
-        </button>
+        <div className="flex items-end gap-2">
+          <textarea
+            rows={input.includes("\n") || input.length > 140 ? 4 : 2}
+            maxLength={MAX_PROMPT_CHARS}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                sendMessage();
+              }
+            }}
+            placeholder="Ask anything about your sermon... (Shift+Enter for new line)"
+            aria-label="Ask anything about your sermon"
+            className="max-h-40 flex-1 resize-y rounded-2xl border border-transparent bg-[#F3F5F7] px-3.5 py-2 text-xs leading-relaxed text-[#0D1F28] placeholder-[#70848F] focus:border-[#D5E1E6] focus:bg-white focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={streaming || !input.trim()}
+            aria-label="Send message"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#002A3C] text-white transition hover:bg-[#0B435B] disabled:opacity-45"
+          >
+            {streaming ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+        {input.length > 0 && (
+          <p className="mt-1 px-1 text-[10px] text-[#70848F]">
+            {countWords(input).toLocaleString()} words · {input.length.toLocaleString()} /{" "}
+            {MAX_PROMPT_CHARS.toLocaleString()} chars
+          </p>
+        )}
       </form>
 
       <ConfirmModal

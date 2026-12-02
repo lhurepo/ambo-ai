@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
+import { checkpointAndCloseDb } from "@/lib/db";
 import { logAuditEvent, safeErrorResponse } from "@/lib/security";
 
 export async function POST(req: Request) {
@@ -14,8 +15,11 @@ export async function POST(req: Request) {
 
     logAuditEvent(user.id, "system_shutdown", "User requested local server shutdown");
 
-    // Allow the HTTP response to flush cleanly before terminating the local server
+    // Allow the HTTP response to flush cleanly, then checkpoint SQLite WAL before exit
     setTimeout(() => {
+      try {
+        checkpointAndCloseDb();
+      } catch {}
       try {
         process.kill(process.pid, "SIGTERM");
       } catch {}

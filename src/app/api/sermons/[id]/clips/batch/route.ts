@@ -8,6 +8,7 @@ import { clips, sermons } from "@/lib/db/schema";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { renderClipMp4, renderClipThumbnailJpg } from "@/lib/jobs/pipeline";
 import { copyFileToExportDir } from "@/lib/local-export";
+import { getRendersDir, resolveStoredDataFilePath } from "@/lib/paths";
 import { assertSafeDataPath, isValidUuid, safeErrorResponse } from "@/lib/security";
 
 export async function POST(
@@ -63,9 +64,10 @@ export async function POST(
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/(^-|-$)/g, "") || `clip-${i + 1}`;
+      const resolvedClip = resolveStoredDataFilePath(c.renderedPath);
       const mp4Path =
-        c.renderedPath && fs.existsSync(c.renderedPath) && c.renderStatus === "completed"
-          ? c.renderedPath
+        resolvedClip && fs.existsSync(resolvedClip) && c.renderStatus === "completed"
+          ? resolvedClip
           : await renderClipMp4(c.id);
       const thumbPath = includeThumbnails
         ? await renderClipThumbnailJpg(c.id).catch(() => null)
@@ -90,7 +92,7 @@ export async function POST(
       });
     }
 
-    const renderDir = assertSafeDataPath(path.join(process.cwd(), "data", "renders", id));
+    const renderDir = assertSafeDataPath(getRendersDir(id));
     fs.mkdirSync(renderDir, { recursive: true });
     const slug =
       sermon.title

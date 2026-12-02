@@ -1,73 +1,65 @@
-# Ambo AI — The Garden Church Edition
+# Ambo AI — Desktop App (The Garden Church Edition)
 
-**Turn one sermon into church-branded PDFs, study guides, vertical video clips, and podcast MP3s — 100% free & private on your Mac.**
+**Turn one sermon into church-branded PDFs, study guides, vertical video clips, and podcast MP3s — 100% private & saved locally on your computer.**
 
-Ambo AI runs strictly on your own computer (`http://127.0.0.1:3000`, never exposed to Wi-Fi or the internet), transcribes audio/video locally with `faster-whisper`, renders 9:16 vertical clips with FFmpeg, and uses your existing Claude Team / Pro subscription via `claude auth login` (or free Gemini / Ollama / built-in offline engine).
-
----
-
-## Easy Mac Setup (3 Steps)
-
-### Step 1: One-Time Tools Setup
-Open **Terminal** (`Cmd + Space` → type `Terminal` → press **Return**) and run:
-
-1. **Install Homebrew** (skip if `brew --version` already works):
-   ```bash
-   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-   ```
-   *(If Homebrew asks you to run two `echo` / `eval` commands at the end on Apple Silicon, copy and run those too.)*
-
-2. **Install Git, Node.js, FFmpeg, and Python**:
-   ```bash
-   brew install git node ffmpeg python
-   ```
-
-3. **Install & Sign In to Claude CLI** (uses your existing Claude subscription, no API key needed):
-   ```bash
-   curl -fsSL https://claude.ai/install.sh | bash
-   claude auth login
-   ```
+Ambo AI is a native desktop app built with Electron and Next.js. No terminal commands or Node.js setup are required to install or run it.
 
 ---
 
-### Step 2: Download & Build Ambo AI
-In Terminal, run:
+## Install & Run (For Users)
+
+1. Go to the **[GitHub Releases](https://github.com/lhurepo/ambo-ai/releases/latest)** page and download the installer for your computer:
+   - **Mac (Apple Silicon / Intel):** `Ambo AI-...-arm64.dmg` (or `.dmg`)
+   - **Windows:** `Ambo AI Setup ....exe`
+   - **Linux:** `Ambo AI-....AppImage`
+2. **On Mac:** Open the `.dmg`, drag **Ambo AI** into **Applications**, then **Right-click → Open** on first launch (standard macOS prompt for unsigned apps).
+3. **First Launch:**
+   - Ambo AI opens straight into your local workspace — no sign-in required.
+   - FFmpeg is already bundled inside the app.
+   - To transcribe audio/video locally with `faster-whisper`, open **Settings → Appearance & General → Mac System Check** and click **Install Transcription Engine** (requires Python 3 on the machine; Ambo AI sets it up automatically in your user data folder).
+   - To connect your Claude Team/Pro account, install Claude Code once and run `claude auth login` (or select Gemini / Ollama / Built-in Offline Engine in **Settings → AI & Transcription**).
+
+---
+
+## Bulletproof Local Data Persistence & Storage Manager
+
+Everything you create stays safely on your device across every app close and update:
+- **macOS:** `~/Library/Application Support/Ambo AI/data/`
+- **Windows:** `%APPDATA%\Ambo AI\data\`
+- **Linux:** `~/.config/Ambo AI/data/`
+
+Features built in:
+- **Auto-Save Everywhere:** Sermon edits, custom generation rules, chat prompts (up to **120,000 characters / ~20,000 words**), PDF Studio layout choices, active workspace tabs, and clip settings auto-save continuously and flush cleanly on close.
+- **Move Storage Folder:** In **Settings → Appearance & General → Local Storage & Space**, view disk usage (Videos & Audio, Rendered Clips, Database, Temp Cache) or move your storage folder onto an external SSD.
+- **Full Workspace Backups:** Export a complete `.zip` backup (database + videos + rendered clips) or fast `.db` snapshot, and restore anytime.
+
+---
+
+## Easy 1-Click Updates (GitHub Releases)
+
+- **Inside the app:** Click **Update app** in the bottom-left sidebar (a **New** badge appears automatically whenever a GitHub Release is published), then click **Update & restart now**.
+- Your sermons, videos, clips, prompts, and settings remain untouched in your local data folder.
+
+---
+
+## Releasing a New Version (For Maintainers)
+
+1. Commit your changes on `main`.
+2. Run one command:
+   ```bash
+   pnpm release
+   # or: pnpm release:minor / pnpm release:major
+   ```
+   This bumps `package.json` version, commits `chore(release): vX.Y.Z`, creates tag `vX.Y.Z`, and pushes `main` + tags to GitHub.
+3. GitHub Actions (`.github/workflows/release.yml`) automatically builds the macOS (`.dmg` + `.zip`), Windows (`.exe`), and Linux (`.AppImage`) installers and publishes them to **GitHub Releases**.
+
+---
+
+## Local Development
 
 ```bash
-git clone https://github.com/lhurepo/ambo-ai.git ~/ambo-ai
-cd ~/ambo-ai
-npm install
-npm run build
-open .
+pnpm install
+pnpm electron:dev   # Runs Next.js + Electron Desktop window
+# or:
+pnpm dev            # Web dev server only
 ```
-
-*(Optional: to set up the Python transcription worker right away instead of waiting for first launch, also run `python3 -m venv python-worker/.venv && python-worker/.venv/bin/pip install -r python-worker/requirements.txt`.)*
-
----
-
-### Step 3: Create a 1-Click Desktop Shortcut
-1. In the **Finder** window that just opened, find **`Start Ambo AI.command`**.
-2. **First time only (macOS security prompt):** Right-click **`Start Ambo AI.command`** → click **Open** → click **Open**.
-3. Right-click **`Start Ambo AI.command`** → click **Make Alias** → drag the alias onto your **Desktop** (you can rename it to **Ambo AI**).
-
-From now on, just **double-click Ambo AI on your Desktop** — it starts privately in the background and opens in your browser. When you're done, click **Shut down app** in the bottom-left sidebar to stop it completely.
-
----
-
-## Easy 1-Click Updates
-Whenever new features or fixes are pushed to GitHub:
-
-- **Inside Ambo AI:** Click **Update app** in the bottom-left sidebar, then click **Update & restart now**.
-- **Or from Finder:** Double-click **`Update Ambo AI.command`** in your `~/ambo-ai` folder.
-
-Your sermons, clips, custom prompts, and settings are stored locally in `data/` and stay untouched during every update.
-
----
-
-## Key Features
-- **Sermon Workspace:** Upload MP4/MOV/MP3, paste a YouTube link, or upload a manuscript (`TXT`, `MD`, `PDF`, `DOCX`, `PPTX`).
-- **Garden Church PDF Packet:** Branded PDFs using official Garden Church **Yankee** fonts (plus Editorial/Classic/Modern pairings), customizable layout styles, and an editable **AI PDF Design Prompt** linked to your logged-in Claude / AI account.
-- **9:16 Video Clip Studio:** Auto-curated sermon moments, speaker tracking, Garden Church default caption overlay theme, 12 distinct fonts, toggleable captions/uppercase/karaoke/face-framing controls, and MP4 / `.zip` export.
-- **Custom Download Folders & Dark Mode (`Settings`):** Choose custom Mac save folders (e.g. Desktop/Movies) or browser downloads, toggle Light/Dark/System mode, run a Mac system check, and configure default speaker & AI/Whisper settings.
-- **Spotify MP3 Export:** One-click 192kbps stereo MP3 audio export from any sermon video.
-- **Custom Generation Rules (`/prompt-library`):** Customize the AI instructions used automatically on every sermon.

@@ -6,6 +6,7 @@ import { clips, sermons } from "@/lib/db/schema";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { copyFileToExportDir } from "@/lib/local-export";
 import { renderClipMp4 } from "@/lib/jobs/pipeline";
+import { resolveStoredDataFilePath } from "@/lib/paths";
 import { safeErrorResponse } from "@/lib/security";
 
 export async function GET(
@@ -28,7 +29,7 @@ export async function GET(
       .get();
     if (!sermon) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-    let mp4Path = clip.renderedPath;
+    let mp4Path = resolveStoredDataFilePath(clip.renderedPath);
     if (!mp4Path || !fs.existsSync(mp4Path) || clip.renderStatus !== "completed") {
       mp4Path = await renderClipMp4(clipId);
     }

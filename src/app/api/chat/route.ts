@@ -7,7 +7,7 @@ import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { answerOfflineChat } from "@/lib/ai/offline-engine";
 import { getEffectiveGenerationPrompts } from "@/lib/ai/default-generation-prompts";
 import { streamLlmCompletion, type ChatTurn } from "@/lib/ai/provider";
-import type { LlmProvider } from "@/lib/types";
+import { MAX_PROMPT_CHARS, type LlmProvider } from "@/lib/types";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { isValidUuid, safeErrorResponse } from "@/lib/security";
 
@@ -28,9 +28,9 @@ export async function POST(req: Request) {
     const { sermonId, message } = await req.json();
     const cleanId = String(sermonId || "");
     const cleanMsg = String(message || "").trim();
-    if (!isValidUuid(cleanId) || !cleanMsg || cleanMsg.length > 6000) {
+    if (!isValidUuid(cleanId) || !cleanMsg || cleanMsg.length > MAX_PROMPT_CHARS) {
       return NextResponse.json(
-        { error: "Valid sermonId and message (up to 6000 chars) are required." },
+        { error: `Valid sermonId and message (up to ${MAX_PROMPT_CHARS.toLocaleString()} chars) are required.` },
         { status: 400 }
       );
     }
@@ -76,7 +76,7 @@ Always ground your answers in the sermon transcript/manuscript provided below, c
 
 SERMON CONTENT:
 """
-${sourceText.slice(0, 22000)}
+${sourceText.slice(0, 60000)}
 """`;
 
     const turns: ChatTurn[] = [

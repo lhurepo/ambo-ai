@@ -51,6 +51,7 @@ export interface ClipItem {
   transcriptExcerpt: string;
   captionSettings: CaptionSettings;
   renderStatus: string;
+  renderedPath?: string | null;
   renderError?: string | null;
 }
 
@@ -289,6 +290,7 @@ export function ClipStudio({
       const res = await fetch(`/api/clips/${activeClip.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
+        keepalive: true,
         body: JSON.stringify({ captionSettings: next, applyToAll }),
       });
       if (!res.ok) throw new Error("Failed to save caption style");
@@ -306,10 +308,18 @@ export function ClipStudio({
   };
 
   const handleRename = async () => {
-    if (!activeClip || !titleDraft.trim()) return;
+    if (!activeClip || !titleDraft.trim()) {
+      setRenaming(false);
+      return;
+    }
+    if (titleDraft.trim() === activeClip.title) {
+      setRenaming(false);
+      return;
+    }
     await fetch(`/api/clips/${activeClip.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
+      keepalive: true,
       body: JSON.stringify({ title: titleDraft.trim() }),
     });
     setRenaming(false);
@@ -712,6 +722,8 @@ export function ClipStudio({
                         type="text"
                         value={titleDraft}
                         onChange={(e) => setTitleDraft(e.target.value)}
+                        onKeyDown={(e) => e.key === "Enter" && void handleRename()}
+                        onBlur={() => void handleRename()}
                         aria-label="Clip title"
                         className="flex-1 rounded-lg border border-[#D5E1E6] bg-white px-2.5 py-1 text-xs text-[#0D1F28]"
                       />
@@ -1007,10 +1019,22 @@ export function ClipStudio({
                   </button>
                 </div>
                 {activeClip.renderStatus === "completed" && (
-                  <p className="mt-2 inline-flex items-center gap-1 text-xs text-emerald-700">
-                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                    MP4 ready
-                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-3">
+                    <p className="inline-flex items-center gap-1 text-xs text-emerald-700">
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      MP4 saved locally
+                    </p>
+                    {activeClip.renderedPath && (
+                      <button
+                        type="button"
+                        onClick={() => void revealPathInFinder(activeClip.renderedPath!)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#002A3C] hover:underline"
+                      >
+                        <FolderOpen className="h-3 w-3" aria-hidden="true" />
+                        Reveal MP4
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}

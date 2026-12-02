@@ -60,11 +60,11 @@ export async function generateAllSermonResources(params: {
   }
 
   try {
-    const truncated = text.slice(0, 26000);
+    const truncated = text.slice(0, 60000);
     const segmentGuide =
       segments.length > 0
         ? segments
-            .slice(0, 80)
+            .slice(0, 140)
             .map((s) => `[${Math.round(s.start * 1000)}-${Math.round(s.end * 1000)}] ${s.text}`)
             .join("\n")
         : "";
@@ -101,7 +101,7 @@ ${schemaLines}
         },
         { role: "user", content: promptCore },
       ],
-      { jsonMode: true, maxTokens: 4096, temperature: 0.45, timeoutMs: 120000 }
+      { jsonMode: true, maxTokens: 8192, temperature: 0.45, timeoutMs: 120000 }
     );
 
     const parsed = extractJsonBlock(rawAssets);
@@ -134,7 +134,7 @@ From these timestamped sermon segments ([startMs-endMs] text), return JSON:
 {"clips":[{"title":"4-6 word hook","category":"Application|Inspirational|Pastoral|Teaching","startMs":number,"endMs":number,"transcriptExcerpt":"exact words"}]}
 
 Segments:
-${segmentGuide.slice(0, 14000)}`,
+${segmentGuide.slice(0, 24000)}`,
               },
             ],
             { jsonMode: true, maxTokens: 1500, temperature: 0.3, timeoutMs: 45000 }
@@ -217,11 +217,11 @@ ${customInstruction ? `\nAdditional instruction for this run: ${customInstructio
 
 Sermon text:
 """
-${text.slice(0, 22000)}
+${text.slice(0, 60000)}
 """`,
       },
     ],
-    { temperature: 0.6, maxTokens: 2500, timeoutMs: 90000 }
+    { temperature: 0.6, maxTokens: 4096, timeoutMs: 90000 }
   );
 
   return result.trim() || fallback.assets[assetType] || "";

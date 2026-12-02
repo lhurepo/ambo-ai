@@ -9,6 +9,7 @@ import { clips, sermonAssets, sermons } from "@/lib/db/schema";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { copyFileToExportDir } from "@/lib/local-export";
 import { renderClipMp4 } from "@/lib/jobs/pipeline";
+import { getRendersDir, resolveStoredDataFilePath } from "@/lib/paths";
 import { safeErrorResponse } from "@/lib/security";
 
 export async function GET(
@@ -32,13 +33,16 @@ export async function GET(
     const assetsList = db.select().from(sermonAssets).where(eq(sermonAssets.sermonId, id)).all();
 
     for (const c of clipList) {
-      if (!c.renderedPath || !fs.existsSync(c.renderedPath) || c.renderStatus !== "completed") {
+      const resolved = resolveStoredDataFilePath(c.renderedPath);
+      if (!resolved || !fs.existsSync(resolved) || c.renderStatus !== "completed") {
         try {
           const rendered = await renderClipMp4(c.id);
           c.renderedPath = rendered;
         } catch (err) {
           console.warn("Skip failed clip in zip:", c.id, err);
         }
+      } else {
+        c.renderedPath = resolved;
       }
     }
 
@@ -66,7 +70,7 @@ export async function GET(
           { status: 400 }
         );
       }
-      const tmpDir = path.join(process.cwd(), "data", "renders", id);
+      const tmpDir = getRendersDir(id);
       fs.mkdirSync(tmpDir, { recursive: true });
       const tmpZip = path.join(tmpDir, `${slug}-tmp.zip`);
       await new Promise<void>((resolve, reject) => {

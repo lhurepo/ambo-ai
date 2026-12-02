@@ -13,6 +13,8 @@ import { saveBufferToExportDir } from "@/lib/local-export";
 import {
   ASSET_TYPES,
   DEFAULT_PDF_DESIGN,
+  MAX_CUSTOM_INSTRUCTION_CHARS,
+  MAX_PROMPT_CHARS,
   type AssetType,
   type LlmProvider,
   type PdfDesignSpec,
@@ -132,11 +134,11 @@ export async function POST(
       const prompts = getEffectiveGenerationPrompts(user.id);
       const pdfPrompt =
         typeof body.pdfPrompt === "string" && body.pdfPrompt.trim()
-          ? body.pdfPrompt.trim().slice(0, 4000)
+          ? body.pdfPrompt.trim().slice(0, MAX_PROMPT_CHARS)
           : prompts.pdf_design?.promptText || "";
       const customInstruction =
         typeof body.customInstruction === "string" && body.customInstruction.trim()
-          ? body.customInstruction.trim().slice(0, 1500)
+          ? body.customInstruction.trim().slice(0, MAX_CUSTOM_INSTRUCTION_CHARS)
           : undefined;
 
       const aiRes = await designPdfWithAi({

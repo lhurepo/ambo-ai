@@ -5,6 +5,7 @@ import { db, ensureDbInitialized } from "@/lib/db";
 import { prompts } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
 import { isValidResourceId, safeErrorResponse } from "@/lib/security";
+import { MAX_PROMPT_CHARS } from "@/lib/types";
 
 export async function GET() {
   const user = await getCurrentUser();
@@ -37,6 +38,12 @@ export async function POST(req: Request) {
 
     if (!title || !promptBody) {
       return NextResponse.json({ error: "Title and prompt body are required." }, { status: 400 });
+    }
+    if (promptBody.length > MAX_PROMPT_CHARS) {
+      return NextResponse.json(
+        { error: `Prompt body cannot exceed ${MAX_PROMPT_CHARS.toLocaleString()} characters.` },
+        { status: 400 }
+      );
     }
 
     const now = Date.now();
@@ -74,6 +81,13 @@ export async function PATCH(req: Request) {
       .where(and(eq(prompts.id, id), eq(prompts.userId, user.id)))
       .get();
     if (!existing) return NextResponse.json({ error: "Prompt not found" }, { status: 404 });
+
+    if (typeof body.body === "string" && body.body.trim().length > MAX_PROMPT_CHARS) {
+      return NextResponse.json(
+        { error: `Prompt body cannot exceed ${MAX_PROMPT_CHARS.toLocaleString()} characters.` },
+        { status: 400 }
+      );
+    }
 
     db.update(prompts)
       .set({

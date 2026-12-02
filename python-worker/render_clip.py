@@ -10,14 +10,17 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-# Ensure Homebrew & ffmpeg-full binaries are visible even when launched from Finder/Node
+# Ensure Homebrew, ffmpeg-full, and bundled AMBO_BIN_DIR binaries are visible
 EXTRA_BIN_PATHS = [
     "/opt/homebrew/opt/ffmpeg-full/bin",
     "/usr/local/opt/ffmpeg-full/bin",
     "/opt/homebrew/bin",
     "/usr/local/bin",
 ]
-os.environ["PATH"] = os.pathsep.join(EXTRA_BIN_PATHS + [os.environ.get("PATH", "")])
+CURRENT_PATH = os.environ.get("PATH", "")
+BUNDLED_BIN = os.environ.get("AMBO_BIN_DIR", "").strip()
+ALL_PATHS = [p for p in EXTRA_BIN_PATHS if p] + ([CURRENT_PATH] if CURRENT_PATH else []) + ([BUNDLED_BIN] if BUNDLED_BIN else [])
+os.environ["PATH"] = os.pathsep.join(ALL_PATHS)
 
 FONT_MAP = {
     "GardenResolve": "Resolve Sans Bold Cm",
@@ -55,7 +58,12 @@ ASPECT_RES = {
     "16:9": (1920, 1080),
 }
 
-BRAND_DIR = Path(__file__).resolve().parent.parent / "public" / "brand" / "garden"
+_ENV_BRAND_DIR = os.environ.get("AMBO_BRAND_DIR", "").strip()
+BRAND_DIR = (
+    Path(_ENV_BRAND_DIR)
+    if _ENV_BRAND_DIR and Path(_ENV_BRAND_DIR).exists()
+    else Path(__file__).resolve().parent.parent / "public" / "brand" / "garden"
+)
 
 
 def compute_crop_box(src_w: int, src_h: int, out_w: int, out_h: int, center_x: float) -> tuple[int, int, int, int]:

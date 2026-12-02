@@ -62,6 +62,8 @@ export const sermons = sqliteTable("sermons", {
   transcriptText: text("transcript_text"),
   segmentsJson: text("segments_json"), // JSON array of TranscriptSegment
   faceTrackJson: text("face_track_json"), // JSON { width, height, points: [{t, centerX, centerY, detected}] }
+  pdfStateJson: text("pdf_state_json").notNull().default("{}"),
+  workspaceStateJson: text("workspace_state_json").notNull().default("{}"),
   clipsUnseen: integer("clips_unseen").notNull().default(1),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),

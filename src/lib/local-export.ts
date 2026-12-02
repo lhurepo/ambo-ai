@@ -1,6 +1,7 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { getDataDir } from "./paths";
 
 export function formatHomeDisplayPath(absPath: string): string {
   const home = os.homedir();
@@ -15,7 +16,14 @@ export function isPathWithinAllowedExportRoots(absPath: string): boolean {
   const home = path.resolve(os.homedir());
   const resolved = path.resolve(absPath);
   const tmpRoot = path.resolve(os.tmpdir());
-  const allowedRoots = [home, "/Volumes", "/tmp", tmpRoot];
+  const dataRoot = path.resolve(getDataDir());
+  const allowedRoots = [home, tmpRoot, dataRoot, "/Volumes", "/tmp", "/media", "/mnt"];
+  if (process.platform === "win32") {
+    // Allow user-chosen local or external Windows drives (e.g. D:\Sermons)
+    if (/^[a-zA-Z]:\\/.test(resolved) && !resolved.toLowerCase().startsWith("c:\\windows")) {
+      return true;
+    }
+  }
   return allowedRoots.some(
     (root) => resolved === root || resolved.startsWith(root.endsWith(path.sep) ? root : root + path.sep)
   );

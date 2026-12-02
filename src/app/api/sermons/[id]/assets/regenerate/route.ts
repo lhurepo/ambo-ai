@@ -6,7 +6,12 @@ import { sermonAssets, sermons } from "@/lib/db/schema";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { regenerateSingleAsset } from "@/lib/ai/generators";
 import { getEffectiveGenerationPrompts } from "@/lib/ai/default-generation-prompts";
-import { ASSET_TYPES, type AssetType, type LlmProvider } from "@/lib/types";
+import {
+  ASSET_TYPES,
+  MAX_CUSTOM_INSTRUCTION_CHARS,
+  type AssetType,
+  type LlmProvider,
+} from "@/lib/types";
 import { isValidUuid, safeErrorResponse } from "@/lib/security";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -81,7 +86,9 @@ export async function POST(
       title: sermon.title,
       text: sourceText,
       assetType,
-      customInstruction: body.customInstruction ? String(body.customInstruction).slice(0, 1500) : undefined,
+      customInstruction: body.customInstruction
+        ? String(body.customInstruction).slice(0, MAX_CUSTOM_INSTRUCTION_CHARS)
+        : undefined,
       config: {
         provider: (settings.llmProvider as LlmProvider) || "offline",
         apiKey: settings.decryptedApiKey || "",

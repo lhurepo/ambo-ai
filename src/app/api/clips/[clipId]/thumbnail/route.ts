@@ -7,6 +7,7 @@ import { clips, sermons } from "@/lib/db/schema";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { renderClipThumbnailJpg } from "@/lib/jobs/pipeline";
 import { copyFileToExportDir } from "@/lib/local-export";
+import { getRendersDir } from "@/lib/paths";
 import { assertSafeDataPath, isValidUuid, safeErrorResponse } from "@/lib/security";
 
 export async function GET(
@@ -37,7 +38,7 @@ export async function GET(
     const refresh = searchParams.get("refresh") === "1";
 
     const expectedPath = assertSafeDataPath(
-      path.join(process.cwd(), "data", "renders", sermon.id, `${clipId}_cover.jpg`)
+      path.join(getRendersDir(sermon.id), `${clipId}_cover.jpg`)
     );
     const needRender =
       refresh ||

@@ -5,7 +5,8 @@ import os from "os";
 import path from "path";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { checkClaudeCliStatus } from "@/lib/ai/provider";
-import { withLocalBinPath } from "@/lib/env-path";
+import { resolveFfmpegBin, withLocalBinPath } from "@/lib/env-path";
+import { isPythonModuleAvailable } from "@/lib/jobs/pipeline";
 import {
   formatHomeDisplayPath,
   isPathWithinAllowedExportRoots,
@@ -37,7 +38,7 @@ export async function GET() {
 
     const claude = await checkClaudeCliStatus(settings.decryptedApiKey || undefined);
 
-    const ffProbe = spawnSync("ffmpeg", ["-filters", "-hide_banner"], {
+    const ffProbe = spawnSync(resolveFfmpegBin(), ["-filters", "-hide_banner"], {
       env,
       encoding: "utf8",
       timeout: 4000,
@@ -46,14 +47,7 @@ export async function GET() {
     const libassAvailable =
       ffmpegInstalled && /\bass\b|libass/.test(ffProbe.stdout || "");
 
-    const venvPy = path.join(process.cwd(), "python-worker", ".venv", "bin", "python");
-    const pyBin = fs.existsSync(venvPy) ? venvPy : "python3";
-    const pyCheck = spawnSync(pyBin, ["-c", "import faster_whisper; print('ok')"], {
-      env,
-      encoding: "utf8",
-      timeout: 6000,
-    });
-    const whisperReady = pyCheck.status === 0;
+    const whisperReady = isPythonModuleAvailable("faster_whisper");
 
     return NextResponse.json({
       platform: process.platform,
@@ -180,6 +174,9 @@ export async function POST(req: Request) {
       if (process.platform === "darwin") {
         const args = stat.isDirectory() ? [absTarget] : ["-R", absTarget];
         await execFileAsync("open", args, 10_000);
+      } else if (process.platform === "win32") {
+        const args = stat.isDirectory() ? [absTarget] : ["/select,", absTarget];
+        spawnSync("explorer.exe", args, { env: withLocalBinPath() });
       } else {
         const dirToOpen = stat.isDirectory() ? absTarget : path.dirname(absTarget);
         spawnSync("xdg-open", [dirToOpen], { env: withLocalBinPath() });

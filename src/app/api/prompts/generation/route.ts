@@ -10,6 +10,7 @@ import {
   getEffectiveGenerationPrompts,
 } from "@/lib/ai/default-generation-prompts";
 import { logAuditEvent, safeErrorResponse } from "@/lib/security";
+import { MAX_PROMPT_CHARS } from "@/lib/types";
 
 export async function GET() {
   const user = await getCurrentUser();
@@ -39,9 +40,9 @@ export async function PUT(req: Request) {
     if (!ALLOWED_GENERATION_KEYS.has(assetType)) {
       return NextResponse.json({ error: "Unknown generation prompt key." }, { status: 400 });
     }
-    if (!promptText || promptText.length > 4000) {
+    if (!promptText || promptText.length > MAX_PROMPT_CHARS) {
       return NextResponse.json(
-        { error: "Prompt text must be between 1 and 4000 characters." },
+        { error: `Prompt text must be between 1 and ${MAX_PROMPT_CHARS.toLocaleString()} characters.` },
         { status: 400 }
       );
     }

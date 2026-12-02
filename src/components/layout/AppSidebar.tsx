@@ -19,6 +19,8 @@ import {
 } from "lucide-react";
 import { ConfirmModal } from "@/components/ui/ConfirmModal";
 import { useTheme } from "@/components/ui/ThemeProvider";
+import { useToast } from "@/components/ui/ToastProvider";
+import { getDesktopApi } from "@/lib/desktop";
 import { UpdateAppModal } from "./UpdateAppModal";
 
 interface AppSidebarProps {
@@ -31,14 +33,41 @@ export function AppSidebar({ onNewSermon }: AppSidebarProps) {
   const pathname = usePathname() || "";
   const router = useRouter();
   const { toggleDark } = useTheme();
+  const { success } = useToast();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updatesAvailable, setUpdatesAvailable] = useState(0);
   const [shutdownModalOpen, setShutdownModalOpen] = useState(false);
   const [shuttingDown, setShuttingDown] = useState(false);
   const [isShutDown, setIsShutDown] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(false);
 
   useEffect(() => {
+    const desktop = getDesktopApi();
+    if (desktop) {
+      setIsDesktop(true);
+      const unsubMenu = desktop.onMenuAction((action) => {
+        if (action === "new-sermon") onNewSermon();
+        else if (action === "open-settings") router.push("/settings");
+        else if (action === "check-updates") setUpdateModalOpen(true);
+      });
+      const unsubUpdate = desktop.onUpdateState((ev) => {
+        if (ev.state === "available" || ev.state === "downloaded") {
+          setUpdatesAvailable(1);
+        } else if (ev.state === "up-to-date") {
+          setUpdatesAvailable(0);
+        }
+      });
+      const unsubDl = desktop.onDownloadCompleted((ev) => {
+        success(`Saved ${ev.fileName}`);
+      });
+      return () => {
+        unsubMenu();
+        unsubUpdate();
+        unsubDl();
+      };
+    }
+
     fetch("/api/system/update")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -47,7 +76,7 @@ export function AppSidebar({ onNewSermon }: AppSidebarProps) {
         }
       })
       .catch(() => {});
-  }, []);
+  }, [onNewSermon, router, success]);
 
   const handleLogout = async () => {
     await fetch("/api/auth/signup", {
@@ -62,6 +91,11 @@ export function AppSidebar({ onNewSermon }: AppSidebarProps) {
   const handleShutdown = async () => {
     setShuttingDown(true);
     try {
+      const desktop = getDesktopApi();
+      if (desktop) {
+        await desktop.quitApp();
+        return;
+      }
       await fetch("/api/system/shutdown", { method: "POST" });
     } catch {
       // Server may close the socket right as it exits
@@ -196,7 +230,7 @@ export function AppSidebar({ onNewSermon }: AppSidebarProps) {
           className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium text-[#4E6470] transition hover:bg-rose-50 hover:text-rose-700"
         >
           <Power className="h-4 w-4 shrink-0 text-[#70848F]" aria-hidden="true" />
-          Shut down app
+          {isDesktop ? "Quit Ambo AI" : "Shut down app"}
         </button>
 
         <button
@@ -272,9 +306,13 @@ export function AppSidebar({ onNewSermon }: AppSidebarProps) {
 
       <ConfirmModal
         open={shutdownModalOpen}
-        title="Shut down Ambo AI?"
-        description="This stops the local Ambo AI server on your Mac so it is no longer running in the background. Double-click Ambo AI on your Desktop anytime to start it again."
-        confirmLabel="Shut down"
+        title={isDesktop ? "Quit Ambo AI?" : "Shut down Ambo AI?"}
+        description={
+          isDesktop
+            ? "All of your edits, prompts, videos, and settings are saved locally. Quit Ambo AI now?"
+            : "This stops the local Ambo AI server on your Mac so it is no longer running in the background. Double-click Ambo AI on your Desktop anytime to start it again."
+        }
+        confirmLabel={isDesktop ? "Quit" : "Shut down"}
         variant="danger"
         loading={shuttingDown}
         onConfirm={handleShutdown}

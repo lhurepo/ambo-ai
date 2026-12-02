@@ -3,6 +3,7 @@
 import React, { useRef, useState } from "react";
 import { FileText, Film, Link2, Loader2, Upload, X } from "lucide-react";
 import { useToast } from "@/components/ui/ToastProvider";
+import { getDesktopApi } from "@/lib/desktop";
 
 interface NewSermonModalProps {
   open: boolean;
@@ -38,7 +39,12 @@ export function NewSermonModal({
     setUploadingKind(kind);
     try {
       const fd = new FormData();
-      fd.append("file", file);
+      const localPath = getDesktopApi()?.getPathForFile(file);
+      if (localPath) {
+        fd.append("localFilePath", localPath);
+      } else {
+        fd.append("file", file);
+      }
       fd.append("kind", kind);
       if (attachToSermonId) fd.append("sermonId", attachToSermonId);
       if (title.trim()) fd.append("title", title.trim());

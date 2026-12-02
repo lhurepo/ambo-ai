@@ -210,8 +210,14 @@ async function callClaudeCli(
     : "sonnet";
 
   const args = ["-p", "--tools", "", "--no-session-persistence", "--output-format", "text", "--model", model];
+  let stdinPayload = transcriptTurns;
   if (systemMsg) {
-    args.push("--system-prompt", systemMsg);
+    if (systemMsg.length > 10_000) {
+      // Pipe large system prompts via stdin to avoid OS ARG_MAX / E2BIG limits
+      stdinPayload = `<system_instructions>\n${systemMsg}\n</system_instructions>\n\n${transcriptTurns}`;
+    } else {
+      args.push("--system-prompt", systemMsg);
+    }
   }
 
   return new Promise((resolve, reject) => {
@@ -264,7 +270,7 @@ async function callClaudeCli(
       resolve(out);
     });
 
-    child.stdin.write(transcriptTurns);
+    child.stdin.write(stdinPayload);
     child.stdin.end();
   });
 }

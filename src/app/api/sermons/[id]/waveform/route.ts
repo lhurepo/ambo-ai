@@ -6,7 +6,8 @@ import { and, eq } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
-import { withLocalBinPath } from "@/lib/env-path";
+import { resolveFfmpegBin, withLocalBinPath } from "@/lib/env-path";
+import { getUploadsDir, resolveStoredDataFilePath } from "@/lib/paths";
 import { assertSafeDataPath, isValidUuid, safeErrorResponse } from "@/lib/security";
 
 const BUCKETS = 220;
@@ -14,7 +15,7 @@ const BUCKETS = 220;
 function extractWaveformPeaks(mediaPath: string): Promise<number[]> {
   return new Promise((resolve) => {
     const child = spawn(
-      "ffmpeg",
+      resolveFfmpegBin(),
       ["-v", "error", "-i", mediaPath, "-vn", "-ac", "1", "-ar", "100", "-f", "s8", "-"],
       { env: withLocalBinPath(), stdio: ["ignore", "pipe", "ignore"] }
     );
@@ -70,13 +71,14 @@ export async function GET(
       .get();
     if (!sermon) return NextResponse.json({ error: "Sermon not found" }, { status: 404 });
 
-    if (!sermon.mediaPath || !fs.existsSync(sermon.mediaPath)) {
+    const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
+    if (!resolvedMedia || !fs.existsSync(resolvedMedia)) {
       return NextResponse.json({ peaks: [], durationSec: sermon.durationSec || 0 });
     }
 
-    const safeMediaPath = assertSafeDataPath(sermon.mediaPath);
+    const safeMediaPath = assertSafeDataPath(resolvedMedia);
     const cachePath = assertSafeDataPath(
-      path.join(process.cwd(), "data", "uploads", id, "waveform.json")
+      path.join(getUploadsDir(id), "waveform.json")
     );
 
     if (fs.existsSync(cachePath)) {

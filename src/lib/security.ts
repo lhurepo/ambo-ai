@@ -4,34 +4,41 @@ import path from "path";
 import { NextResponse } from "next/server";
 import { db, ensureDbInitialized } from "./db";
 import { auditLogs } from "./db/schema";
+import { getDataDir } from "./paths";
 
-const SECRET_FILE = path.join(process.cwd(), "data", ".secret.key");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{3,64}$/;
 
 let cachedKey: Buffer | null = null;
+let cachedKeyPath = "";
 
 function getEncryptionKey(): Buffer {
-  if (cachedKey) return cachedKey;
+  const secretFile = path.join(getDataDir(), ".secret.key");
+  if (cachedKey && cachedKeyPath === secretFile) return cachedKey;
+
   const envSecret = process.env.AMBO_SECRET_KEY;
   if (envSecret && envSecret.trim().length >= 8) {
     cachedKey = crypto.createHash("sha256").update(envSecret.trim()).digest();
+    cachedKeyPath = secretFile;
     return cachedKey;
   }
-  const dataDir = path.dirname(SECRET_FILE);
+
+  const dataDir = path.dirname(secretFile);
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
-  if (fs.existsSync(SECRET_FILE)) {
-    const hex = fs.readFileSync(SECRET_FILE, "utf8").trim();
+  if (fs.existsSync(secretFile)) {
+    const hex = fs.readFileSync(secretFile, "utf8").trim();
     if (/^[0-9a-f]{64}$/i.test(hex)) {
       cachedKey = Buffer.from(hex, "hex");
+      cachedKeyPath = secretFile;
       return cachedKey;
     }
   }
   const key = crypto.randomBytes(32);
-  fs.writeFileSync(SECRET_FILE, key.toString("hex"), { mode: 0o600 });
+  fs.writeFileSync(secretFile, key.toString("hex"), { mode: 0o600 });
   cachedKey = key;
+  cachedKeyPath = secretFile;
   return cachedKey;
 }
 
@@ -75,7 +82,7 @@ export function isValidResourceId(id: string): boolean {
 
 export function assertSafeDataPath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
-  const dataRoot = path.resolve(process.cwd(), "data") + path.sep;
+  const dataRoot = path.resolve(getDataDir()) + path.sep;
   if (!resolved.startsWith(dataRoot)) {
     throw new Error("Invalid file path");
   }

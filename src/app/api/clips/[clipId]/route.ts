@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { aiSettings, clips, sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
+import { resolveStoredDataFilePath } from "@/lib/paths";
 import { DEFAULT_CAPTION_SETTINGS } from "@/lib/types";
 import { isValidUuid, safeErrorResponse } from "@/lib/security";
 
@@ -78,9 +79,17 @@ export async function PATCH(
 
     db.update(clips).set(updates).where(eq(clips.id, clipId)).run();
     const updated = db.select().from(clips).where(eq(clips.id, clipId)).get();
+    const resolvedRendered = resolveStoredDataFilePath(updated?.renderedPath);
     return NextResponse.json({
       ok: true,
-      clip: updated ? { ...updated, captionSettings: JSON.parse(updated.captionSettingsJson) } : null,
+      clip: updated
+        ? {
+            ...updated,
+            renderedPath:
+              resolvedRendered && fs.existsSync(resolvedRendered) ? resolvedRendered : updated.renderedPath,
+            captionSettings: JSON.parse(updated.captionSettingsJson),
+          }
+        : null,
     });
   } catch (err) {
     return safeErrorResponse(err, "Could not update clip.");
@@ -106,7 +115,8 @@ export async function DELETE(
     .get();
   if (!sermon) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-  if (clip.renderedPath) fs.rmSync(clip.renderedPath, { force: true });
+  const resolvedRendered = resolveStoredDataFilePath(clip.renderedPath);
+  if (resolvedRendered) fs.rmSync(resolvedRendered, { force: true });
   db.delete(clips).where(eq(clips.id, clipId)).run();
   return NextResponse.json({ ok: true });
 }

@@ -2,11 +2,14 @@ import { NextResponse } from "next/server";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { Readable } from "stream";
+import { pipeline as streamPipeline } from "stream/promises";
 import { desc, eq, and } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { clips, sermonAssets, sermons } from "@/lib/db/schema";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
-import { startSermonPipeline } from "@/lib/jobs/pipeline";
+import { resumeInterruptedJobs, startSermonPipeline } from "@/lib/jobs/pipeline";
+import { getRendersDir, getUploadsDir, isDesktopMode, resolveStoredDataFilePath } from "@/lib/paths";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { assertSafeDataPath, isValidUuid, logAuditEvent, safeErrorResponse } from "@/lib/security";
 
@@ -52,6 +55,7 @@ export async function GET(req: Request) {
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   ensureDbInitialized();
+  resumeInterruptedJobs();
   const { searchParams } = new URL(req.url);
   const q = (searchParams.get("q") || "").trim().toLowerCase();
   const filter = searchParams.get("filter") || "all";
@@ -229,6 +233,9 @@ export async function POST(req: Request) {
 
     const formData = await req.formData();
     const file = formData.get("file") as File | null;
+    const localFilePathRaw = formData.get("localFilePath")
+      ? String(formData.get("localFilePath")).trim()
+      : "";
     const kind = String(formData.get("kind") || "auto"); // media | manuscript | auto
     const attachToId = formData.get("sermonId") ? String(formData.get("sermonId")) : null;
     const customTitle = formData.get("title") ? String(formData.get("title")).trim() : "";
@@ -237,7 +244,14 @@ export async function POST(req: Request) {
       : "";
     const tags = normalizeTagInput(formData.get("tags"));
 
-    if (!file) {
+    const useLocalCopy =
+      isDesktopMode() &&
+      localFilePathRaw.length > 0 &&
+      !localFilePathRaw.includes("\0") &&
+      fs.existsSync(localFilePathRaw) &&
+      fs.statSync(localFilePathRaw).isFile();
+
+    if (!file && !useLocalCopy) {
       return NextResponse.json({ error: "No file provided." }, { status: 400 });
     }
 
@@ -249,13 +263,16 @@ export async function POST(req: Request) {
       );
     }
 
-    const originalName = file.name || "sermon-upload";
+    const originalName = useLocalCopy
+      ? path.basename(localFilePathRaw)
+      : file?.name || "sermon-upload";
+    const fileSize = useLocalCopy ? fs.statSync(localFilePathRaw).size : file!.size;
     const ext = path.extname(originalName).toLowerCase();
     const isMediaExt = [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".mp3", ".wav", ".m4a", ".mpeg", ".ogg", ".aac"].includes(ext);
     const detectedKind = kind === "auto" ? (isMediaExt ? "media" : "manuscript") : kind;
 
     const sizeLimit = detectedKind === "media" ? MAX_MEDIA_BYTES : MAX_MANUSCRIPT_BYTES;
-    if (file.size > sizeLimit) {
+    if (fileSize > sizeLimit) {
       return NextResponse.json(
         {
           error:
@@ -272,13 +289,19 @@ export async function POST(req: Request) {
     }
 
     const sermonId = attachToId || crypto.randomUUID();
-    const workDir = assertSafeDataPath(path.join(process.cwd(), "data", "uploads", sermonId));
+    const workDir = assertSafeDataPath(getUploadsDir(sermonId));
     fs.mkdirSync(workDir, { recursive: true });
 
     const safeName = path.basename(originalName).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.bin";
     const targetPath = assertSafeDataPath(path.join(workDir, `${detectedKind}_${safeName}`));
-    const arrayBuf = await file.arrayBuffer();
-    fs.writeFileSync(targetPath, Buffer.from(arrayBuf));
+    if (useLocalCopy) {
+      fs.copyFileSync(localFilePathRaw, targetPath);
+    } else if (file) {
+      const nodeStream = Readable.fromWeb(
+        file.stream() as unknown as import("stream/web").ReadableStream
+      );
+      await streamPipeline(nodeStream, fs.createWriteStream(targetPath));
+    }
 
     const now = Date.now();
     const cleanTitle =
@@ -301,8 +324,8 @@ export async function POST(req: Request) {
       }
 
       const nextSourceType =
-        (detectedKind === "media" && existing.manuscriptPath) ||
-        (detectedKind === "manuscript" && existing.mediaPath)
+        (detectedKind === "media" && resolveStoredDataFilePath(existing.manuscriptPath)) ||
+        (detectedKind === "manuscript" && resolveStoredDataFilePath(existing.mediaPath))
           ? "both"
           : detectedKind;
 
@@ -310,7 +333,7 @@ export async function POST(req: Request) {
         db.update(sermons)
           .set({
             mediaPath: targetPath,
-            mediaMime: file.type || "video/mp4",
+            mediaMime: file?.type || "video/mp4",
             mediaFileName: originalName,
             sourceType: nextSourceType,
             status: "queued",
@@ -351,7 +374,7 @@ export async function POST(req: Request) {
           progress: 4,
           progressMessage: "Upload complete — queued for processing...",
           mediaPath: detectedKind === "media" ? targetPath : null,
-          mediaMime: detectedKind === "media" ? file.type || "video/mp4" : null,
+          mediaMime: detectedKind === "media" ? file?.type || "video/mp4" : null,
           mediaFileName: detectedKind === "media" ? originalName : null,
           manuscriptPath: detectedKind === "manuscript" ? targetPath : null,
           manuscriptFileName: detectedKind === "manuscript" ? originalName : null,
@@ -385,8 +408,8 @@ export async function DELETE(req: Request) {
   db.delete(sermonAssets).where(eq(sermonAssets.sermonId, id)).run();
   db.delete(sermons).where(eq(sermons.id, id)).run();
 
-  const upDir = assertSafeDataPath(path.join(process.cwd(), "data", "uploads", id));
-  const renDir = assertSafeDataPath(path.join(process.cwd(), "data", "renders", id));
+  const upDir = assertSafeDataPath(getUploadsDir(id));
+  const renDir = assertSafeDataPath(getRendersDir(id));
   fs.rmSync(upDir, { recursive: true, force: true });
   fs.rmSync(renDir, { recursive: true, force: true });
 

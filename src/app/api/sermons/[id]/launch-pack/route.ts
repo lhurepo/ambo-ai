@@ -11,6 +11,7 @@ import { GENERATION_PROMPT_SLOTS } from "@/lib/ai/default-generation-prompts";
 import { segmentsToSrt, segmentsToVtt } from "@/lib/captions";
 import { ensureSermonMp3, renderClipMp4, renderClipThumbnailJpg } from "@/lib/jobs/pipeline";
 import { createDatedExportSubfolder } from "@/lib/local-export";
+import { getRendersDir, resolveStoredDataFilePath } from "@/lib/paths";
 import { renderGardenChurchPdf, type GardenPdfSection } from "@/lib/pdf/garden-pdf";
 import { assertSafeDataPath, isValidUuid, logAuditEvent, safeErrorResponse } from "@/lib/security";
 import { DEFAULT_PDF_DESIGN, type PdfDesignSpec, type TranscriptSegment } from "@/lib/types";
@@ -138,10 +139,11 @@ export async function POST(
         : `\n---\n\n## ${k.replace(/_/g, " ").toUpperCase()}\n\n${getAsset(k)}\n`
     );
 
-    const hasMedia = Boolean(sermon.mediaPath && fs.existsSync(sermon.mediaPath));
+    const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
+    const hasMedia = Boolean(resolvedMedia && fs.existsSync(resolvedMedia));
     let mp3Path: string | null = null;
-    if (hasMedia && sermon.mediaPath) {
-      mp3Path = await ensureSermonMp3(id, sermon.mediaPath).catch(() => null);
+    if (hasMedia && resolvedMedia) {
+      mp3Path = await ensureSermonMp3(id, resolvedMedia).catch(() => null);
     }
 
     const srtContent =
@@ -171,9 +173,10 @@ export async function POST(
             .replace(/[^a-z0-9]+/g, "-")
             .replace(/(^-|-$)/g, "") || `clip-${i + 1}`;
         try {
+          const resolvedClip = resolveStoredDataFilePath(c.renderedPath);
           const mp4Path =
-            c.renderedPath && fs.existsSync(c.renderedPath) && c.renderStatus === "completed"
-              ? c.renderedPath
+            resolvedClip && fs.existsSync(resolvedClip) && c.renderStatus === "completed"
+              ? resolvedClip
               : await renderClipMp4(c.id);
           const thumbPath = await renderClipThumbnailJpg(c.id).catch(() => null);
           renderedClips.push({
@@ -229,7 +232,7 @@ export async function POST(
       });
     }
 
-    const renderDir = assertSafeDataPath(path.join(process.cwd(), "data", "renders", id));
+    const renderDir = assertSafeDataPath(getRendersDir(id));
     fs.mkdirSync(renderDir, { recursive: true });
     const slug =
       sermon.title

@@ -1,4 +1,5 @@
 import type { ExportMode } from "./types";
+import { getDesktopApi } from "./desktop";
 
 export interface ExportPreferences {
   exportMode: ExportMode;
@@ -25,6 +26,11 @@ export async function fetchExportPreferences(): Promise<ExportPreferences> {
 
 export async function revealPathInFinder(targetPath: string): Promise<void> {
   try {
+    const desktop = getDesktopApi();
+    if (desktop) {
+      await desktop.revealInFolder(targetPath);
+      return;
+    }
     await fetch("/api/system/folders", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

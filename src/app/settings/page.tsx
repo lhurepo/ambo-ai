@@ -11,6 +11,7 @@ import {
   EyeOff,
   FileText,
   FolderOpen,
+  HardDrive,
   HardDriveDownload,
   Loader2,
   Monitor,
@@ -22,6 +23,7 @@ import {
   Sparkles,
   Sun,
   Terminal,
+  Trash2,
   Upload,
 } from "lucide-react";
 import { AuthenticatedShell } from "@/components/layout/AuthenticatedShell";
@@ -33,10 +35,12 @@ import {
   revealPathInFinder,
   saveBlobWithMode,
 } from "@/lib/client-download";
+import { countWords, getDesktopApi } from "@/lib/desktop";
 import {
   DEFAULT_CAPTION_SETTINGS,
   DEFAULT_PDF_DESIGN,
   FONT_OPTIONS,
+  MAX_PROMPT_CHARS,
   OVERLAY_COLOR_THEMES,
   PDF_COLOR_THEMES,
   type CaptionSettings,
@@ -63,6 +67,50 @@ interface HealthInfo {
     whisper: { ready: boolean };
     database: { ready: boolean };
   };
+}
+
+interface StorageInfo {
+  dataDir: string;
+  displayDataDir: string;
+  defaultDataDir: string;
+  displayDefaultDataDir: string;
+  isCustomLocation: boolean;
+  usage: {
+    databaseBytes: number;
+    uploadsBytes: number;
+    rendersBytes: number;
+    tempCacheBytes: number;
+    totalBytes: number;
+  };
+  diskFreeBytes: number;
+  counts: {
+    sermons: number;
+    clips: number;
+    renderedClips: number;
+    customPrompts: number;
+  };
+  pythonWorker: {
+    whisperReady: boolean;
+    venvDir: string;
+    setupStatus?: {
+      running: boolean;
+      message: string;
+      error: string | null;
+      done: boolean;
+    } | null;
+  };
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
 const PROVIDER_ORDER: LlmProvider[] = [
@@ -133,15 +181,40 @@ export default function SettingsPage() {
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [clearingKey, setClearingKey] = useState(false);
 
-  // Backup & Restore
+  // Backup, Storage & Restore
   const restoreInputRef = useRef<HTMLInputElement>(null);
-  const [exportingBackup, setExportingBackup] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState<"db" | "zip" | null>(null);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restoringBackup, setRestoringBackup] = useState(false);
   const [backupNotice, setBackupNotice] = useState<{
     savedPath: string;
     displayPath: string;
   } | null>(null);
+  const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
+  const [cleaningCache, setCleaningCache] = useState(false);
+  const [movingStorage, setMovingStorage] = useState(false);
+  const [installingPython, setInstallingPython] = useState(false);
+  const [autoSaveStatus, setAutoSaveStatus] = useState<"" | "saving" | "saved">("");
+  const settingsHydratedRef = useRef(false);
+
+  const loadStorage = async () => {
+    try {
+      const res = await fetch("/api/system/storage", { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as StorageInfo;
+        setStorageInfo(data);
+        if (data.pythonWorker?.setupStatus?.running) {
+          setInstallingPython(true);
+        } else if (installingPython && data.pythonWorker?.setupStatus?.done) {
+          setInstallingPython(false);
+          void loadHealth();
+        } else if (installingPython && data.pythonWorker?.setupStatus?.error) {
+          setInstallingPython(false);
+          toastError(data.pythonWorker.setupStatus.error);
+        }
+      }
+    } catch {}
+  };
 
   const loadHealth = async () => {
     setCheckingHealth(true);
@@ -207,10 +280,24 @@ export default function SettingsPage() {
           setPdfPrompt(pdfSlot.promptText);
         }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        setLoading(false);
+        setTimeout(() => {
+          settingsHydratedRef.current = true;
+        }, 50);
+      });
 
     void loadHealth();
+    void loadStorage();
   }, [router, setThemeMode]);
+
+  useEffect(() => {
+    if (!installingPython) return;
+    const t = setInterval(() => {
+      void loadStorage();
+    }, 2000);
+    return () => clearInterval(t);
+  }, [installingPython]);
 
   const checkClaudeCli = async () => {
     setCheckingClaude(true);
@@ -264,6 +351,18 @@ export default function SettingsPage() {
   const pickFolder = async (target: "pdf" | "media") => {
     setPickingFor(target);
     try {
+      const desktop = getDesktopApi();
+      if (desktop) {
+        const res = await desktop.pickFolder(
+          target === "pdf" ? "Choose PDF & Notes Save Folder" : "Choose Videos & Clips Save Folder"
+        );
+        if (res.cancelled || !res.path) return;
+        if (target === "pdf") setPdfExportDir(res.path);
+        else setMediaExportDir(res.path);
+        setExportMode("folder");
+        return;
+      }
+
       const res = await fetch("/api/system/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -285,6 +384,11 @@ export default function SettingsPage() {
 
   const openFolderInFinder = async (dirPath: string) => {
     if (!dirPath.trim()) return;
+    const desktop = getDesktopApi();
+    if (desktop) {
+      await desktop.revealInFolder(dirPath.trim());
+      return;
+    }
     await fetch("/api/system/folders", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -292,34 +396,127 @@ export default function SettingsPage() {
     });
   };
 
-  const handleExportBackup = async () => {
-    setExportingBackup(true);
+  const handleExportBackup = async (format: "db" | "zip" = "db") => {
+    setExportingBackup(format);
     setBackupNotice(null);
     try {
       const prefs = await fetchExportPreferences();
       const saveToDisk =
         prefs.exportMode === "folder" && Boolean(prefs.pdfExportDir || prefs.mediaExportDir);
       if (saveToDisk) {
-        const res = await fetch("/api/system/backup?saveToDisk=1");
+        const res = await fetch(`/api/system/backup?format=${format}&saveToDisk=1`);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || "Could not save backup.");
         setBackupNotice({ savedPath: data.savedPath, displayPath: data.displayPath });
         return;
       }
-      const res = await fetch("/api/system/backup");
+      const res = await fetch(`/api/system/backup?format=${format}`);
       if (!res.ok) throw new Error("Could not create backup.");
       const blob = await res.blob();
       const today = new Date().toISOString().slice(0, 10);
       await saveBlobWithMode({
         blob,
-        fileName: `amboai-backup-${today}.db`,
-        mimeType: "application/octet-stream",
+        fileName: format === "zip" ? `amboai-full-backup-${today}.zip` : `amboai-backup-${today}.db`,
+        mimeType: format === "zip" ? "application/zip" : "application/octet-stream",
         exportMode: prefs.exportMode,
       });
     } catch (err) {
       toastError(err instanceof Error ? err.message : "Backup export failed.");
     } finally {
-      setExportingBackup(false);
+      setExportingBackup(null);
+    }
+  };
+
+  const handleCleanCache = async () => {
+    setCleaningCache(true);
+    try {
+      const res = await fetch("/api/system/storage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "clean_cache" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not clean temporary cache.");
+      success(`Cleaned ${formatBytes(Number(data.freedBytes || 0))} of temporary cache.`);
+      await loadStorage();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Cache cleanup failed.");
+    } finally {
+      setCleaningCache(false);
+    }
+  };
+
+  const handleMoveStorage = async () => {
+    setMovingStorage(true);
+    try {
+      let chosenPath = "";
+      const desktop = getDesktopApi();
+      if (desktop) {
+        const res = await desktop.pickFolder("Choose New Local Storage Folder for Ambo AI");
+        if (res.cancelled || !res.path) return;
+        chosenPath = res.path;
+      } else {
+        const res = await fetch("/api/system/folders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "pick" }),
+        });
+        const data = await res.json();
+        if (data.cancelled || !data.path) return;
+        chosenPath = data.absPath || data.path;
+      }
+
+      const moveRes = await fetch("/api/system/storage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "move_storage", targetDir: chosenPath }),
+      });
+      const moveData = await moveRes.json().catch(() => ({}));
+      if (!moveRes.ok) throw new Error(moveData.error || "Could not move storage folder.");
+      success(`Moved Ambo AI storage to ${moveData.displayDataDir || chosenPath}`);
+      await loadStorage();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not move storage.");
+    } finally {
+      setMovingStorage(false);
+    }
+  };
+
+  const handleResetDefaultStorage = async () => {
+    setMovingStorage(true);
+    try {
+      const res = await fetch("/api/system/storage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reset_default_location" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not reset storage location.");
+      success(`Storage moved back to ${data.displayDataDir}`);
+      await loadStorage();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Reset failed.");
+    } finally {
+      setMovingStorage(false);
+    }
+  };
+
+  const handleSetupPythonWorker = async () => {
+    setInstallingPython(true);
+    try {
+      const res = await fetch("/api/system/storage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "setup_python_worker" }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || "Could not start transcription engine setup.");
+      }
+      await loadStorage();
+    } catch (err) {
+      setInstallingPython(false);
+      toastError(err instanceof Error ? err.message : "Setup failed.");
     }
   };
 
@@ -345,6 +542,65 @@ export default function SettingsPage() {
       setRestoringBackup(false);
     }
   };
+
+  // Auto-save settings changes locally after initial hydration
+  useEffect(() => {
+    if (!settingsHydratedRef.current || loading) return;
+    const timer = setTimeout(async () => {
+      setAutoSaveStatus("saving");
+      try {
+        const reqs: Promise<Response>[] = [
+          fetch("/api/settings/ai", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            keepalive: true,
+            body: JSON.stringify({
+              llmProvider,
+              baseUrl,
+              model,
+              whisperModel,
+              whisperLanguage,
+              exportMode,
+              pdfExportDir: pdfExportDir.trim(),
+              mediaExportDir: mediaExportDir.trim(),
+              defaultPdfDesign: pdfDesign,
+              defaultCaptionSettings: captionDefaults,
+              themePreference: themeMode,
+              defaultSpeaker: defaultSpeaker.trim(),
+            }),
+          }),
+        ];
+        if (pdfPrompt.trim()) {
+          reqs.push(
+            fetch("/api/prompts/generation", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              keepalive: true,
+              body: JSON.stringify({ assetType: "pdf_design", promptText: pdfPrompt.trim() }),
+            })
+          );
+        }
+        const [res] = await Promise.all(reqs);
+        if (res.ok) setAutoSaveStatus("saved");
+      } catch {}
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [
+    loading,
+    llmProvider,
+    baseUrl,
+    model,
+    whisperModel,
+    whisperLanguage,
+    exportMode,
+    pdfExportDir,
+    mediaExportDir,
+    pdfDesign,
+    captionDefaults,
+    themeMode,
+    defaultSpeaker,
+    pdfPrompt,
+  ]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -587,54 +843,173 @@ export default function SettingsPage() {
                   </div>
 
                   {healthInfo?.health && (
-                    <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      {[
-                        {
-                          label: "Claude CLI (claude auth login)",
-                          ok: healthInfo.health.claudeCli.loggedIn,
-                          detail: healthInfo.health.claudeCli.message,
-                        },
-                        {
-                          label: "FFmpeg Video & Audio",
-                          ok: healthInfo.health.ffmpeg.installed,
-                          detail: healthInfo.health.ffmpeg.installed
-                            ? healthInfo.health.ffmpeg.libass
-                              ? "Installed with native libass subtitles"
-                              : "Installed (using built-in Pillow captions)"
-                            : "Not found — run `brew install ffmpeg`",
-                        },
-                        {
-                          label: "Local Transcription (faster-whisper)",
-                          ok: healthInfo.health.whisper.ready,
-                          detail: healthInfo.health.whisper.ready
-                            ? "Ready to transcribe privately on CPU"
-                            : "Python worker not set up yet",
-                        },
-                        {
-                          label: "Local Database (SQLite)",
-                          ok: healthInfo.health.database.ready,
-                          detail: "Sermons, clips & prompts stored locally",
-                        },
-                      ].map((row) => (
-                        <div
-                          key={row.label}
-                          className="rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] p-3 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-[#0D1F28]">{row.label}</span>
-                            <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                row.ok
-                                  ? "bg-emerald-50 text-emerald-700"
-                                  : "bg-amber-50 text-amber-800"
-                              }`}
-                            >
-                              {row.ok ? "Ready" : "Check"}
-                            </span>
+                    <div className="mt-4 space-y-3">
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        {[
+                          {
+                            label: "Claude CLI (claude auth login)",
+                            ok: healthInfo.health.claudeCli.loggedIn,
+                            detail: healthInfo.health.claudeCli.message,
+                          },
+                          {
+                            label: "FFmpeg Video & Audio",
+                            ok: healthInfo.health.ffmpeg.installed,
+                            detail: healthInfo.health.ffmpeg.installed
+                              ? healthInfo.health.ffmpeg.libass
+                                ? "Installed with native libass subtitles"
+                                : "Installed (bundled / built-in Pillow captions)"
+                              : "Not found — run `brew install ffmpeg`",
+                          },
+                          {
+                            label: "Local Transcription (faster-whisper)",
+                            ok: healthInfo.health.whisper.ready,
+                            detail: healthInfo.health.whisper.ready
+                              ? "Ready to transcribe privately on CPU"
+                              : storageInfo?.pythonWorker?.setupStatus?.running
+                                ? storageInfo.pythonWorker.setupStatus.message
+                                : "Click below to set up local transcription",
+                          },
+                          {
+                            label: "Local Database (SQLite)",
+                            ok: healthInfo.health.database.ready,
+                            detail: "Sermons, clips & prompts stored locally",
+                          },
+                        ].map((row) => (
+                          <div
+                            key={row.label}
+                            className="rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] p-3 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#0D1F28]">{row.label}</span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                  row.ok
+                                    ? "bg-emerald-50 text-emerald-700"
+                                    : "bg-amber-50 text-amber-800"
+                                }`}
+                              >
+                                {row.ok ? "Ready" : "Check"}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-[11px] text-[#4E6470]">{row.detail}</p>
                           </div>
-                          <p className="mt-1 text-[11px] text-[#4E6470]">{row.detail}</p>
+                        ))}
+                      </div>
+                      {!healthInfo.health.whisper.ready && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#D5E1E6] bg-[#F4F2E6]/60 px-4 py-3 text-xs">
+                          <span className="text-[#1D3519]">
+                            {installingPython
+                              ? storageInfo?.pythonWorker?.setupStatus?.message ||
+                                "Installing Python transcription worker..."
+                              : "Local Whisper transcription isn't installed in this app data folder yet."}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={installingPython}
+                            onClick={() => void handleSetupPythonWorker()}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[#1D3519] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#274622] disabled:opacity-60"
+                          >
+                            {installingPython && (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            )}
+                            {installingPython ? "Installing..." : "Install Transcription Engine"}
+                          </button>
                         </div>
-                      ))}
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                <section className="rounded-2xl border border-[#E5EAEF] bg-white p-6">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 className="inline-flex items-center gap-2 text-base font-semibold text-[#0D1F28]">
+                        <HardDrive className="h-4 w-4 text-[#002A3C]" aria-hidden="true" />
+                        Local Storage &amp; Space
+                      </h2>
+                      <p className="mt-1 text-xs text-[#4E6470]">
+                        All sermons, videos, rendered clips, custom prompts, and edits stay safely on your device across every app update.
+                      </p>
+                    </div>
+                    {storageInfo && (
+                      <button
+                        type="button"
+                        onClick={() => void openFolderInFinder(storageInfo.dataDir)}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-3 py-1.5 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7]"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                        Open Data Folder
+                      </button>
+                    )}
+                  </div>
+
+                  {storageInfo && (
+                    <div className="mt-4 space-y-4">
+                      <div className="rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] p-3.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-[#4E6470]">Active Storage Folder</span>
+                          {storageInfo.isCustomLocation && (
+                            <span className="rounded-full bg-[#EBF4F7] px-2 py-0.5 text-[10px] font-semibold text-[#002A3C]">
+                              Custom Folder
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 break-all font-mono text-[11px] text-[#0D1F28]">
+                          {storageInfo.displayDataDir}
+                        </p>
+                        <p className="mt-1 text-[11px] text-[#70848F]">
+                          {storageInfo.counts.sermons} sermons · {storageInfo.counts.clips} clips ({storageInfo.counts.renderedClips} rendered) · {storageInfo.counts.customPrompts} custom prompts ·{" "}
+                          {formatBytes(storageInfo.diskFreeBytes)} free on drive
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                        {[
+                          { label: "Videos & Audio", value: formatBytes(storageInfo.usage.uploadsBytes) },
+                          { label: "Rendered Clips", value: formatBytes(storageInfo.usage.rendersBytes) },
+                          { label: "Database & Prompts", value: formatBytes(storageInfo.usage.databaseBytes) },
+                          { label: "Temp Cache", value: formatBytes(storageInfo.usage.tempCacheBytes) },
+                        ].map((stat) => (
+                          <div
+                            key={stat.label}
+                            className="rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] p-3 text-xs"
+                          >
+                            <p className="text-[11px] text-[#4E6470]">{stat.label}</p>
+                            <p className="mt-1 text-sm font-semibold text-[#0D1F28]">{stat.value}</p>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          disabled={movingStorage}
+                          onClick={() => void handleMoveStorage()}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-3.5 py-1.5 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-60"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5 text-[#4E6470]" aria-hidden="true" />
+                          {movingStorage ? "Moving Storage..." : "Move Storage Folder..."}
+                        </button>
+                        {storageInfo.isCustomLocation && (
+                          <button
+                            type="button"
+                            disabled={movingStorage}
+                            onClick={() => void handleResetDefaultStorage()}
+                            className="rounded-full border border-[#D5E1E6] bg-white px-3.5 py-1.5 text-xs font-medium text-[#4E6470] hover:bg-[#F3F5F7] disabled:opacity-60"
+                          >
+                            Reset to Default
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={cleaningCache || storageInfo.usage.tempCacheBytes === 0}
+                          onClick={() => void handleCleanCache()}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-3.5 py-1.5 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-[#4E6470]" aria-hidden="true" />
+                          {cleaningCache ? "Cleaning..." : "Clean Temp Cache"}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </section>
@@ -646,8 +1021,7 @@ export default function SettingsPage() {
                         Local Backup &amp; Restore
                       </h2>
                       <p className="mt-1 text-xs text-[#4E6470]">
-                        Save a portable snapshot of all sermons, notes, clips, and custom prompts
-                        for transferring Macs or keeping weekly backups.
+                        Export a complete portable workspace (.zip including videos, clips, notes &amp; prompts) or a quick database snapshot (.db).
                       </p>
                     </div>
                   </div>
@@ -655,22 +1029,36 @@ export default function SettingsPage() {
                   <div className="mt-4 flex flex-wrap items-center gap-3">
                     <button
                       type="button"
-                      disabled={exportingBackup}
-                      onClick={() => void handleExportBackup()}
+                      disabled={exportingBackup !== null}
+                      onClick={() => void handleExportBackup("zip")}
                       className="inline-flex items-center gap-1.5 rounded-full bg-[#1D3519] px-4 py-2 text-xs font-medium text-white hover:bg-[#274622] disabled:opacity-60"
                     >
-                      {exportingBackup ? (
+                      {exportingBackup === "zip" ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                       ) : (
                         <Download className="h-3.5 w-3.5 text-[#BDD630]" aria-hidden="true" />
                       )}
-                      {exportingBackup ? "Creating Backup..." : "Export Backup (.db)"}
+                      {exportingBackup === "zip" ? "Packaging Full Backup..." : "Export Full Backup (.zip)"}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={exportingBackup !== null}
+                      onClick={() => void handleExportBackup("db")}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-4 py-2 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-60"
+                    >
+                      {exportingBackup === "db" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5 text-[#4E6470]" aria-hidden="true" />
+                      )}
+                      Export Database (.db)
                     </button>
 
                     <input
                       ref={restoreInputRef}
                       type="file"
-                      accept=".db,.sqlite,.sqlite3,.bak"
+                      accept=".zip,.db,.sqlite,.sqlite3,.bak"
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
@@ -921,11 +1309,16 @@ export default function SettingsPage() {
                     </label>
                     <textarea
                       id="settings-pdf-prompt"
-                      rows={4}
+                      rows={5}
+                      maxLength={MAX_PROMPT_CHARS}
                       value={pdfPrompt}
                       onChange={(e) => setPdfPrompt(e.target.value)}
                       className="w-full rounded-xl border border-transparent bg-[#F3F5F7] p-3 text-xs leading-relaxed text-[#0D1F28] focus:border-[#D5E1E6] focus:bg-white focus:outline-none"
                     />
+                    <p className="mt-1 text-[11px] text-[#70848F]">
+                      {countWords(pdfPrompt).toLocaleString()} words · {pdfPrompt.length.toLocaleString()} /{" "}
+                      {MAX_PROMPT_CHARS.toLocaleString()} chars
+                    </p>
                   </div>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -1413,7 +1806,14 @@ export default function SettingsPage() {
               </>
             )}
 
-            <div className="flex items-center justify-end gap-4">
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-xs text-[#70848F]">
+                {autoSaveStatus === "saving"
+                  ? "Saving changes..."
+                  : autoSaveStatus === "saved"
+                    ? "All settings saved locally ✓"
+                    : "Settings auto-save locally"}
+              </span>
               <button
                 type="submit"
                 disabled={saving}
@@ -1444,10 +1844,10 @@ export default function SettingsPage() {
 
       <ConfirmModal
         open={Boolean(restoreFile)}
-        title="Restore local database backup?"
+        title="Restore local workspace backup?"
         description={
           restoreFile
-            ? `Restore "${restoreFile.name}"? Ambo AI automatically saves a safety copy of your current database to data/amboai.db.pre-restore.bak first.`
+            ? `Restore "${restoreFile.name}"? Ambo AI automatically saves a safety copy of your current database (amboai.db.pre-restore.bak) first.`
             : ""
         }
         confirmLabel="Restore Backup"

@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import PDFDocument from "pdfkit";
 import { encodeQrMatrix } from "./qr";
+import { getBrandGardenDir, getFontsDir } from "@/lib/paths";
 import {
   DEFAULT_PDF_DESIGN,
   type PdfDensity,
@@ -27,28 +28,11 @@ export interface GardenPdfInput {
   design?: Partial<PdfDesignSpec>;
 }
 
-const FONTS_DIR = path.join(process.cwd(), "data", "fonts");
-const LOGO_PRIMARY_LIGHT = path.join(
-  process.cwd(),
-  "public",
-  "brand",
-  "garden",
-  "logo-primary-light.png"
-);
-const LOGO_PRIMARY_DARK = path.join(
-  process.cwd(),
-  "public",
-  "brand",
-  "garden",
-  "logo-primary-dark.png"
-);
-const LOGO_MARK_DARK = path.join(
-  process.cwd(),
-  "public",
-  "brand",
-  "garden",
-  "logo-mark-dark.png"
-);
+const FONTS_DIR = getFontsDir();
+const BRAND_GARDEN_DIR = getBrandGardenDir();
+const LOGO_PRIMARY_LIGHT = path.join(BRAND_GARDEN_DIR, "logo-primary-light.png");
+const LOGO_PRIMARY_DARK = path.join(BRAND_GARDEN_DIR, "logo-primary-dark.png");
+const LOGO_MARK_DARK = path.join(BRAND_GARDEN_DIR, "logo-mark-dark.png");
 
 type InlineSpan = { text: string; font: string; underline?: boolean; colorOverride?: string };
 

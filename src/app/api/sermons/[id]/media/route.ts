@@ -5,6 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
+import { resolveStoredDataFilePath } from "@/lib/paths";
 
 function getMime(filePath: string, fallback: string | null): string {
   const ext = path.extname(filePath).toLowerCase();
@@ -32,11 +33,12 @@ export async function GET(
     .where(and(eq(sermons.id, id), eq(sermons.userId, user.id)))
     .get();
 
-  if (!sermon || !sermon.mediaPath || !fs.existsSync(sermon.mediaPath)) {
+  const resolvedMedia = resolveStoredDataFilePath(sermon?.mediaPath);
+  if (!sermon || !resolvedMedia || !fs.existsSync(resolvedMedia)) {
     return NextResponse.json({ error: "Media not found" }, { status: 404 });
   }
 
-  const filePath = sermon.mediaPath;
+  const filePath = resolvedMedia;
   const stat = fs.statSync(filePath);
   const fileSize = stat.size;
   const contentType = getMime(filePath, sermon.mediaMime);

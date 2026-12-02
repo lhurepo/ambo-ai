@@ -6,6 +6,7 @@ import { sermons } from "@/lib/db/schema";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { ensureSermonMp3 } from "@/lib/jobs/pipeline";
 import { copyFileToExportDir } from "@/lib/local-export";
+import { resolveStoredDataFilePath } from "@/lib/paths";
 import { isValidUuid, safeErrorResponse } from "@/lib/security";
 
 export async function GET(
@@ -28,14 +29,15 @@ export async function GET(
       .where(and(eq(sermons.id, id), eq(sermons.userId, user.id)))
       .get();
 
-    if (!sermon || !sermon.mediaPath || !fs.existsSync(sermon.mediaPath)) {
+    const resolvedMedia = resolveStoredDataFilePath(sermon?.mediaPath);
+    if (!sermon || !resolvedMedia || !fs.existsSync(resolvedMedia)) {
       return NextResponse.json(
         { error: "No audio/video media file attached to this sermon." },
         { status: 404 }
       );
     }
 
-    const mp3Path = await ensureSermonMp3(id, sermon.mediaPath);
+    const mp3Path = await ensureSermonMp3(id, resolvedMedia);
 
     const safeTitle =
       sermon.title

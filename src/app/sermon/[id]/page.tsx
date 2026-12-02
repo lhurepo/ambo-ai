@@ -21,6 +21,7 @@ import {
   Mic,
   Package,
   Plus,
+  RefreshCw,
   Share2,
 } from "lucide-react";
 import { AuthenticatedShell } from "@/components/layout/AuthenticatedShell";
@@ -37,7 +38,13 @@ import {
   saveBlobWithMode,
 } from "@/lib/client-download";
 import { useToast } from "@/components/ui/ToastProvider";
-import type { AssetType, FaceTrackData, TranscriptSegment } from "@/lib/types";
+import type {
+  AssetType,
+  FaceTrackData,
+  SermonPdfState,
+  SermonWorkspaceState,
+  TranscriptSegment,
+} from "@/lib/types";
 
 interface SermonDetail {
   id: string;
@@ -63,6 +70,8 @@ interface SermonDetail {
   clipsUnseen: boolean;
   segments: TranscriptSegment[];
   faceTrack: FaceTrackData | null;
+  pdfState?: SermonPdfState;
+  workspaceState?: SermonWorkspaceState;
   createdAt: number;
 }
 
@@ -110,7 +119,20 @@ export default function SermonWorkspacePage() {
   const [savedNotice, setSavedNotice] = useState<{ savedPath: string; displayPath: string } | null>(
     null
   );
+  const [retrying, setRetrying] = useState(false);
   const appliedDeepLinkRef = useRef(false);
+  const restoredWorkspaceRef = useRef(false);
+  const editingDirtyRef = useRef(false);
+  const titleDraftRef = useRef(titleDraft);
+  titleDraftRef.current = titleDraft;
+  const speakerDraftRef = useRef(speakerDraft);
+  speakerDraftRef.current = speakerDraft;
+  const topicDraftRef = useRef(topicDraft);
+  topicDraftRef.current = topicDraft;
+  const seriesDraftRef = useRef(seriesDraft);
+  seriesDraftRef.current = seriesDraft;
+  const tagsDraftRef = useRef(tagsDraft);
+  tagsDraftRef.current = tagsDraft;
 
   const mediaRef = useRef<HTMLVideoElement & HTMLAudioElement>(null);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
@@ -127,17 +149,38 @@ export default function SermonWorkspacePage() {
     }
     const data = await res.json();
     setSermon(data.sermon);
-    setTitleDraft(data.sermon.title);
-    setSpeakerDraft(data.sermon.speaker || "");
-    setTopicDraft(data.sermon.topic || "");
-    setSeriesDraft(data.sermon.seriesName || "");
-    setTagsDraft(Array.isArray(data.sermon.tags) ? data.sermon.tags.join(", ") : "");
+    if (!editingDirtyRef.current) {
+      setTitleDraft(data.sermon.title);
+      setSpeakerDraft(data.sermon.speaker || "");
+      setTopicDraft(data.sermon.topic || "");
+      setSeriesDraft(data.sermon.seriesName || "");
+      setTagsDraft(Array.isArray(data.sermon.tags) ? data.sermon.tags.join(", ") : "");
+    }
     setAssets(data.assets || {});
     setClips(data.clips || []);
     setChatMessages(data.chatMessages || []);
     setLoading(false);
-    if (data.sermon.sourceType === "manuscript" && !data.sermon.hasMedia) {
-      setTopTab((prev) => (prev === "sermon" ? "feedback" : prev));
+
+    if (!restoredWorkspaceRef.current) {
+      restoredWorkspaceRef.current = true;
+      let ws: SermonWorkspaceState = data.sermon.workspaceState || {};
+      try {
+        const localRaw = localStorage.getItem(`ambo:ws:${sermonId}`);
+        if (localRaw) ws = { ...ws, ...JSON.parse(localRaw) };
+      } catch {}
+      if (ws.topTab && ["sermon", "feedback", "discipleship", "socials", "clips", "comms"].includes(ws.topTab)) {
+        if (!(ws.topTab === "clips" && !data.sermon.hasMedia)) {
+          setTopTab(ws.topTab as TopTab);
+        }
+      } else if (data.sermon.sourceType === "manuscript" && !data.sermon.hasMedia) {
+        setTopTab("feedback");
+      }
+      if (ws.sermonSubTab) setSermonSubTab(ws.sermonSubTab as typeof sermonSubTab);
+      if (ws.feedbackSubTab) setFeedbackSubTab(ws.feedbackSubTab as typeof feedbackSubTab);
+      if (ws.discSubTab) setDiscSubTab(ws.discSubTab as typeof discSubTab);
+      if (ws.socialSubTab) setSocialSubTab(ws.socialSubTab as typeof socialSubTab);
+      if (ws.commSubTab) setCommSubTab(ws.commSubTab as typeof commSubTab);
+      if (ws.selectedClipId) setSelectedClipId(ws.selectedClipId);
     }
   }, [router, sermonId]);
 
@@ -223,38 +266,123 @@ export default function SermonWorkspacePage() {
     }
   }, [sermon]);
 
+  const persistMetadata = useCallback(
+    async (keepalive = false, closeEditor = false) => {
+      if (!titleDraftRef.current.trim()) return;
+      const cleanTags = tagsDraftRef.current
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 12);
+      await fetch(`/api/sermons/${sermonId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        keepalive,
+        body: JSON.stringify({
+          title: titleDraftRef.current.trim(),
+          speaker: speakerDraftRef.current.trim(),
+          topic: topicDraftRef.current.trim() || undefined,
+          seriesName: seriesDraftRef.current.trim(),
+          tags: cleanTags,
+        }),
+      });
+      editingDirtyRef.current = false;
+      setSermon((prev) =>
+        prev
+          ? {
+              ...prev,
+              title: titleDraftRef.current.trim(),
+              speaker: speakerDraftRef.current.trim(),
+              topic: topicDraftRef.current.trim() || prev.topic,
+              seriesName: seriesDraftRef.current.trim(),
+              tags: cleanTags,
+            }
+          : prev
+      );
+      if (closeEditor) {
+        setEditingTitle(false);
+        success("Sermon details updated.");
+      }
+    },
+    [sermonId, success]
+  );
+
+  // Auto-save workspace navigation state locally + to SQLite
+  useEffect(() => {
+    if (!restoredWorkspaceRef.current || !sermon) return;
+    const ws: SermonWorkspaceState = {
+      topTab,
+      sermonSubTab,
+      feedbackSubTab,
+      discSubTab,
+      socialSubTab,
+      commSubTab,
+      selectedClipId,
+    };
+    try {
+      localStorage.setItem(`ambo:ws:${sermonId}`, JSON.stringify(ws));
+    } catch {}
+    const timer = setTimeout(() => {
+      fetch(`/api/sermons/${sermonId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspaceState: ws }),
+      }).catch(() => {});
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [
+    sermonId,
+    sermon,
+    topTab,
+    sermonSubTab,
+    feedbackSubTab,
+    discSubTab,
+    socialSubTab,
+    commSubTab,
+    selectedClipId,
+  ]);
+
+  // Auto-save sermon metadata drafts while editing + flush on close
+  useEffect(() => {
+    if (!editingTitle || !editingDirtyRef.current) return;
+    const timer = setTimeout(() => {
+      void persistMetadata(false, false);
+    }, 650);
+    return () => clearTimeout(timer);
+  }, [editingTitle, titleDraft, speakerDraft, topicDraft, seriesDraft, tagsDraft, persistMetadata]);
+
+  useEffect(() => {
+    const flushMeta = () => {
+      if (editingDirtyRef.current) {
+        void persistMetadata(true, false);
+      }
+    };
+    window.addEventListener("beforeunload", flushMeta);
+    return () => {
+      window.removeEventListener("beforeunload", flushMeta);
+      flushMeta();
+    };
+  }, [persistMetadata]);
+
   const handleSaveTitle = async () => {
-    if (!titleDraft.trim()) return;
-    const cleanTags = tagsDraft
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 12);
-    await fetch(`/api/sermons/${sermonId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: titleDraft.trim(),
-        speaker: speakerDraft.trim(),
-        topic: topicDraft.trim() || undefined,
-        seriesName: seriesDraft.trim(),
-        tags: cleanTags,
-      }),
-    });
-    setSermon((prev) =>
-      prev
-        ? {
-            ...prev,
-            title: titleDraft.trim(),
-            speaker: speakerDraft.trim(),
-            topic: topicDraft.trim() || prev.topic,
-            seriesName: seriesDraft.trim(),
-            tags: cleanTags,
-          }
-        : prev
-    );
-    setEditingTitle(false);
-    success("Sermon details updated.");
+    await persistMetadata(false, true);
+  };
+
+  const handleRetryProcessing = async () => {
+    setRetrying(true);
+    try {
+      const res = await fetch(`/api/sermons/${sermonId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "retry" }),
+      });
+      if (!res.ok) throw new Error("Could not restart processing");
+      await loadSermon();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Retry failed.");
+    } finally {
+      setRetrying(false);
+    }
   };
 
   const handleSundayLaunchPack = async () => {
@@ -399,7 +527,10 @@ export default function SermonWorkspacePage() {
                   <input
                     type="text"
                     value={titleDraft}
-                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onChange={(e) => {
+                      editingDirtyRef.current = true;
+                      setTitleDraft(e.target.value);
+                    }}
                     onKeyDown={(e) => e.key === "Enter" && handleSaveTitle()}
                     aria-label="Sermon title"
                     placeholder="Sermon title"
@@ -408,7 +539,10 @@ export default function SermonWorkspacePage() {
                   <input
                     type="text"
                     value={speakerDraft}
-                    onChange={(e) => setSpeakerDraft(e.target.value)}
+                    onChange={(e) => {
+                      editingDirtyRef.current = true;
+                      setSpeakerDraft(e.target.value);
+                    }}
                     onKeyDown={(e) => e.key === "Enter" && handleSaveTitle()}
                     aria-label="Speaker name"
                     placeholder="Speaker"
@@ -417,7 +551,10 @@ export default function SermonWorkspacePage() {
                   <input
                     type="text"
                     value={topicDraft}
-                    onChange={(e) => setTopicDraft(e.target.value)}
+                    onChange={(e) => {
+                      editingDirtyRef.current = true;
+                      setTopicDraft(e.target.value);
+                    }}
                     onKeyDown={(e) => e.key === "Enter" && handleSaveTitle()}
                     aria-label="Topic"
                     placeholder="Topic"
@@ -426,7 +563,10 @@ export default function SermonWorkspacePage() {
                   <input
                     type="text"
                     value={seriesDraft}
-                    onChange={(e) => setSeriesDraft(e.target.value)}
+                    onChange={(e) => {
+                      editingDirtyRef.current = true;
+                      setSeriesDraft(e.target.value);
+                    }}
                     onKeyDown={(e) => e.key === "Enter" && handleSaveTitle()}
                     aria-label="Sermon series"
                     placeholder="Series"
@@ -435,7 +575,10 @@ export default function SermonWorkspacePage() {
                   <input
                     type="text"
                     value={tagsDraft}
-                    onChange={(e) => setTagsDraft(e.target.value)}
+                    onChange={(e) => {
+                      editingDirtyRef.current = true;
+                      setTagsDraft(e.target.value);
+                    }}
                     onKeyDown={(e) => e.key === "Enter" && handleSaveTitle()}
                     aria-label="Tags comma separated"
                     placeholder="Tags (comma-separated)"
@@ -593,7 +736,17 @@ export default function SermonWorkspacePage() {
                 )}
                 {sermon.status === "error" ? `Error: ${sermon.errorMessage}` : sermon.progressMessage}
               </span>
-              {sermon.status !== "error" && (
+              {sermon.status === "error" ? (
+                <button
+                  type="button"
+                  disabled={retrying}
+                  onClick={() => void handleRetryProcessing()}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-white px-3 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${retrying ? "animate-spin" : ""}`} aria-hidden="true" />
+                  Retry processing
+                </button>
+              ) : (
                 <span className="font-mono text-[#4E6470]">{sermon.progress}%</span>
               )}
             </div>
@@ -1031,6 +1184,10 @@ export default function SermonWorkspacePage() {
         sermonId={sermonId}
         sermonTitle={sermon.title}
         defaultQrUrl={sermon.youtubeUrl || ""}
+        initialPdfState={sermon.pdfState}
+        onPdfStateSaved={(nextPdf) =>
+          setSermon((prev) => (prev ? { ...prev, pdfState: nextPdf } : prev))
+        }
         assets={assets}
         onClose={() => setPdfModalOpen(false)}
       />
