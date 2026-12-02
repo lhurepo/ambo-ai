@@ -44,8 +44,12 @@ jobs:
       - name: Prepare Next standalone & Electron bundle
         run: pnpm run dist:prepare
 
+      - name: Unpack & Smoke Test Packaged App
+        run: |
+          pnpm exec electron-builder ${{ matrix.platformFlag }} --dir --publish never
+          node scripts/smoke-test-packaged.mjs
+
       - name: Package & Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: pnpm exec electron-builder ${{ matrix.platformFlag }} --publish always

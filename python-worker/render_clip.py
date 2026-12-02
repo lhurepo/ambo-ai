@@ -424,21 +424,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def probe_has_video(media_path: str) -> tuple[bool, int, int]:
-    cmd = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height", "-of", "json", media_path
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        return False, 0, 0
     try:
-        data = json.loads(res.stdout)
-        streams = data.get("streams") or []
-        if not streams:
-            return False, 0, 0
-        return True, int(streams[0].get("width", 1280)), int(streams[0].get("height", 720))
+        cmd = [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "json", media_path
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            data = json.loads(res.stdout)
+            streams = data.get("streams") or []
+            if streams:
+                return True, int(streams[0].get("width", 1280)), int(streams[0].get("height", 720))
     except Exception:
-        return False, 0, 0
+        pass
+
+    # Fallback via OpenCV when ffprobe binary cannot execute (e.g. Apple Silicon without Rosetta 2)
+    try:
+        cap = cv2.VideoCapture(media_path)
+        if cap.isOpened():
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            ok, _ = cap.read()
+            cap.release()
+            if ok and w > 0 and h > 0:
+                return True, w, h
+        else:
+            cap.release()
+    except Exception:
+        pass
+    return False, 0, 0
 
 
 def ffmpeg_has_ass_filter() -> bool:

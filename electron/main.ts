@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell } from "electron";
 import { autoUpdater } from "electron-updater";
-import { ChildProcess, execFileSync, spawn } from "child_process";
+import { ChildProcess, execFileSync, spawn, spawnSync } from "child_process";
 import fs from "fs";
 import http from "http";
 import https from "https";
@@ -145,14 +145,14 @@ function isMacCodeSigned(): boolean {
   if (process.platform !== "darwin" || !app.isPackaged) return false;
   try {
     const appBundle = path.resolve(process.execPath, "..", "..", "..");
-    execFileSync("codesign", ["-dv", appBundle], { stdio: "pipe", timeout: 3000 });
-    // Ad-hoc signed bundles have Signature=adhoc which fails Squirrel.Mac verification
-    const out = execFileSync("codesign", ["-dvvv", appBundle], {
+    // `codesign -dvvv` writes signing details to stderr
+    const res = spawnSync("codesign", ["-dvvv", appBundle], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
       timeout: 3000,
     });
-    return !/Signature=adhoc/i.test(out);
+    if (res.status !== 0) return false;
+    const out = `${res.stdout || ""}\n${res.stderr || ""}`;
+    return !/Signature=adhoc/i.test(out) && /Authority=Developer ID Application/i.test(out);
   } catch {
     return false;
   }
@@ -302,23 +302,70 @@ async function findAvailablePort(): Promise<number> {
   });
 }
 
-function waitForServerReady(url: string, timeoutMs = 45_000): Promise<void> {
+function readTailLog(logPath: string, maxLines = 30): string {
+  try {
+    if (!fs.existsSync(logPath)) return "";
+    const raw = fs.readFileSync(logPath, "utf8");
+    const lines = raw.trim().split(/\r?\n/);
+    return lines.slice(-maxLines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+function waitForServerReady(
+  url: string,
+  proc: ChildProcess,
+  logPath: string,
+  timeoutMs = 45_000
+): Promise<void> {
   const start = Date.now();
+  let lastHealthError = "";
+
   return new Promise((resolve, reject) => {
+    let done = false;
+    const failWithLog = (prefix: string) => {
+      if (done) return;
+      done = true;
+      const tail = readTailLog(logPath, 30);
+      const details = [prefix, lastHealthError, tail ? `Recent server log:\n${tail}` : ""]
+        .filter(Boolean)
+        .join("\n\n");
+      reject(new Error(details));
+    };
+
+    proc.once("exit", (code, signal) => {
+      if (!done) {
+        failWithLog(`Ambo AI local backend exited unexpectedly (code=${code}, signal=${signal}).`);
+      }
+    });
+
     const probe = () => {
+      if (done) return;
+      if (proc.exitCode !== null) {
+        failWithLog(`Ambo AI local backend exited early with code ${proc.exitCode}.`);
+        return;
+      }
       if (Date.now() - start > timeoutMs) {
-        reject(new Error("Ambo AI local backend timed out starting."));
+        failWithLog("Ambo AI local backend timed out starting.");
         return;
       }
       const req = http.get(`${url}/api/system/health`, { timeout: 2000 }, (res) => {
-        res.resume();
-        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 400) {
-          resolve();
-        } else {
-          setTimeout(probe, 250);
-        }
+        let body = "";
+        res.on("data", (d) => (body += d.toString()));
+        res.on("end", () => {
+          if (done) return;
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 400) {
+            done = true;
+            resolve();
+          } else {
+            lastHealthError = `Health check HTTP ${res.statusCode}: ${body.slice(0, 300)}`;
+            setTimeout(probe, 250);
+          }
+        });
       });
-      req.on("error", () => {
+      req.on("error", (err) => {
+        lastHealthError = err.message;
         setTimeout(probe, 250);
       });
       req.on("timeout", () => {
@@ -333,7 +380,26 @@ function waitForServerReady(url: string, timeoutMs = 45_000): Promise<void> {
 async function stopBackendGracefully(): Promise<void> {
   const proc = serverProcess;
   if (!proc || proc.killed) return;
+  const activeUrl = serverUrl;
   serverProcess = null;
+
+  // Ask backend HTTP endpoint to checkpoint SQLite WAL cleanly first (especially important on Windows)
+  if (activeUrl) {
+    await new Promise<void>((resolve) => {
+      const req = http.request(`${activeUrl}/api/system/shutdown`, { method: "POST", timeout: 1200 }, (res) => {
+        res.resume();
+        resolve();
+      });
+      req.on("error", () => resolve());
+      req.on("timeout", () => {
+        req.destroy();
+        resolve();
+      });
+      req.end();
+    });
+  }
+
+  if (proc.exitCode !== null) return;
 
   await new Promise<void>((resolve) => {
     let settled = false;
@@ -416,7 +482,7 @@ async function startBackendIfNeeded(): Promise<string> {
     logStream.write(`\n[Ambo Server] exited with code ${code}\n`);
   });
 
-  await waitForServerReady(url, 45_000);
+  await waitForServerReady(url, serverProcess, logPath, 45_000);
   return url;
 }
 
@@ -895,7 +961,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle("ambo:reveal-in-folder", async (_event, targetPath: string) => {
     if (!targetPath || !targetPath.trim()) return false;
     const resolved = path.resolve(
-      targetPath.startsWith("~/") ? path.join(os.homedir(), targetPath.slice(2)) : targetPath
+      targetPath.startsWith("~/") || targetPath.startsWith("~\\")
+        ? path.join(os.homedir(), targetPath.slice(2))
+        : targetPath
     );
     if (!fs.existsSync(resolved)) {
       const parent = path.dirname(resolved);

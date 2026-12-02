@@ -79,22 +79,29 @@ export const PROVIDER_DEFAULTS: Record<
 
 export function resolveClaudeBinary(): string | null {
   const env = withLocalBinPath(process.env);
-  const home = env.HOME || "";
+  const home = env.HOME || env.USERPROFILE || "";
   const pathDirs = (env.PATH || "").split(path.delimiter).filter(Boolean);
+  const names = process.platform === "win32" ? ["claude.exe", "claude.cmd", "claude"] : ["claude"];
   const candidates = [
-    path.join(home, ".local", "bin", "claude"),
-    path.join(home, ".claude", "local", "claude"),
-    "/opt/homebrew/bin/claude",
-    "/usr/local/bin/claude",
-    path.join(home, ".volta", "bin", "claude"),
-    path.join(home, ".npm-global", "bin", "claude"),
-    "/usr/bin/claude",
-    ...pathDirs.map((d) => path.join(d, "claude")),
+    ...(home
+      ? names.flatMap((n) => [
+          path.join(home, ".local", "bin", n),
+          path.join(home, ".claude", "local", n),
+          path.join(home, ".volta", "bin", n),
+          path.join(home, ".npm-global", "bin", n),
+        ])
+      : []),
+    ...(process.platform !== "win32" ? ["/opt/homebrew/bin/claude", "/usr/local/bin/claude", "/usr/bin/claude"] : []),
+    ...pathDirs.flatMap((d) => names.map((n) => path.join(d, n))),
   ];
   for (const p of candidates) {
     try {
-      fs.accessSync(p, fs.constants.X_OK);
-      return p;
+      if (process.platform === "win32") {
+        if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+      } else {
+        fs.accessSync(p, fs.constants.X_OK);
+        return p;
+      }
     } catch {}
   }
   return null;

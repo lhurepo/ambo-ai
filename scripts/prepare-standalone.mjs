@@ -44,48 +44,44 @@ function findFileRecursive(dir, targetName, results = []) {
   return results;
 }
 
-export async function rebuildBetterSqliteForElectron(standaloneDir, targetArch = process.arch) {
-  const electronPkg = JSON.parse(
-    fs.readFileSync(require.resolve("electron/package.json"), "utf8")
-  );
-  const electronVersion = electronPkg.version;
-  const { rebuild } = await import("@electron/rebuild");
-
+export function stageBetterSqlitePrebuilds(standaloneDir) {
+  const rootBsqlite = path.resolve(path.dirname(require.resolve("better-sqlite3/package.json")));
   const bsqliteRoot = path.join(standaloneDir, "node_modules", "better-sqlite3");
-  if (!fs.existsSync(bsqliteRoot)) {
-    // Ensure top-level node_modules/better-sqlite3 exists inside standalone for @electron/rebuild
-    const rootBsqlite = fs.realpathSync(path.join(rootDir, "node_modules", "better-sqlite3"));
-    fs.mkdirSync(path.dirname(bsqliteRoot), { recursive: true });
-    fs.cpSync(rootBsqlite, bsqliteRoot, { recursive: true, dereference: true, force: true });
-  }
 
-  console.log(
-    `[prepare-standalone] Rebuilding better-sqlite3 for Electron ${electronVersion} (${targetArch})...`
-  );
-  await rebuild({
-    buildPath: standaloneDir,
-    electronVersion,
-    arch: targetArch,
-    onlyModules: ["better-sqlite3"],
-    force: true,
-  });
+  // Always replace with clean package.json + lib/ + prebuilds/ (never stale build/ or 10MB sqlite3.c)
+  fs.rmSync(bsqliteRoot, { recursive: true, force: true });
+  fs.mkdirSync(bsqliteRoot, { recursive: true });
 
-  const rebuiltBinary = path.join(bsqliteRoot, "build", "Release", "better_sqlite3.node");
-  if (!fs.existsSync(rebuiltBinary)) {
-    throw new Error(`Rebuilt better_sqlite3.node missing at ${rebuiltBinary}`);
-  }
+  fs.copyFileSync(path.join(rootBsqlite, "package.json"), path.join(bsqliteRoot, "package.json"));
+  copyDereferencedSync(path.join(rootBsqlite, "lib"), path.join(bsqliteRoot, "lib"));
+  copyDereferencedSync(path.join(rootBsqlite, "prebuilds"), path.join(bsqliteRoot, "prebuilds"));
 
-  // Sync rebuilt binary into any traced .pnpm copies inside standalone/node_modules
-  const allBindings = findFileRecursive(path.join(standaloneDir, "node_modules"), "better_sqlite3.node");
-  for (const bPath of allBindings) {
-    if (path.resolve(bPath) !== path.resolve(rebuiltBinary)) {
-      fs.copyFileSync(rebuiltBinary, bPath);
+  const prebuildsDir = path.join(bsqliteRoot, "prebuilds");
+  for (const requiredPrebuild of [
+    "darwin-arm64.node",
+    "darwin-x64.node",
+    "win32-x64.node",
+    "linux-x64.node",
+  ]) {
+    const p = path.join(prebuildsDir, requiredPrebuild);
+    if (!fs.existsSync(p)) {
+      throw new Error(`Missing required better-sqlite3 N-API prebuild: ${p}`);
     }
   }
-  console.log(`[prepare-standalone] Synced Electron ABI binary (${allBindings.length} binding(s)).`);
+
+  // Live smoke check on staged better-sqlite3 package before finishing staging
+  const StagedDatabase = require(bsqliteRoot);
+  const testDb = new StagedDatabase(":memory:");
+  const row = testDb.prepare("SELECT 1 AS ok").get();
+  testDb.close();
+  if (!row || row.ok !== 1) {
+    throw new Error("Staged better-sqlite3 failed runtime SELECT 1 smoke check.");
+  }
+
+  console.log("[prepare-standalone] Staged & verified pure N-API better-sqlite3 prebuilds.");
 }
 
-export async function prepareStandalone({ skipNextBuild = false, targetArch = process.arch } = {}) {
+export async function prepareStandalone({ skipNextBuild = false } = {}) {
   if (!skipNextBuild || !fs.existsSync(path.join(standaloneSrc, "server.js"))) {
     console.log("[prepare-standalone] Running Next.js production build...");
     execFileSync(process.platform === "win32" ? "pnpm.cmd" : "pnpm", ["run", "build"], {
@@ -265,16 +261,14 @@ export async function prepareStandalone({ skipNextBuild = false, targetArch = pr
     console.warn("[prepare-standalone] ffprobe-static warning:", e.message);
   }
 
-  await rebuildBetterSqliteForElectron(standaloneDst, targetArch);
+  stageBetterSqlitePrebuilds(standaloneDst);
   console.log("[prepare-standalone] Stage ready at build-stage/");
 }
 
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirect) {
   const skipNextBuild = process.argv.includes("--skip-next-build");
-  const archFlag = process.argv.find((a) => a.startsWith("--arch="));
-  const targetArch = archFlag ? archFlag.split("=")[1] : process.arch;
-  prepareStandalone({ skipNextBuild, targetArch }).catch((err) => {
+  prepareStandalone({ skipNextBuild }).catch((err) => {
     console.error("[prepare-standalone] Failed:", err);
     process.exit(1);
   });

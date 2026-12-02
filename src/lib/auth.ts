@@ -30,6 +30,18 @@ export function verifyPassword(password: string, stored: string): boolean {
 export async function createSessionForUser(userId: string): Promise<string> {
   ensureDbInitialized();
   const token = crypto.randomBytes(32).toString("hex");
+  const cookieStore = await cookies();
+  // Mutate cookies before inserting into SQLite so Server Component renders (which cannot
+  // set cookies) fail cleanly without leaving orphaned session rows.
+  cookieStore.delete(LOGGED_OUT_COOKIE);
+  cookieStore.set(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.AMBO_COOKIE_SECURE === "true",
+    path: "/",
+    maxAge: Math.floor(SESSION_TTL_MS / 1000),
+  });
+
   const now = Date.now();
   try {
     db.delete(sessions).where(lt(sessions.expiresAt, now)).run();
@@ -43,15 +55,6 @@ export async function createSessionForUser(userId: string): Promise<string> {
     })
     .run();
 
-  const cookieStore = await cookies();
-  cookieStore.delete(LOGGED_OUT_COOKIE);
-  cookieStore.set(SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: process.env.AMBO_COOKIE_SECURE === "true",
-    path: "/",
-    maxAge: Math.floor(SESSION_TTL_MS / 1000),
-  });
   return token;
 }
 

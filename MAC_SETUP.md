@@ -3,9 +3,9 @@
 ## 1. Download & Install
 
 1. Open **[GitHub Releases](https://github.com/lhurepo/ambo-ai/releases/latest)** in Safari or Chrome.
-2. Download **`Ambo AI-...-arm64.dmg`** (Apple Silicon M1/M2/M3/M4) or **`Ambo AI-...-x64.dmg`** (Intel Mac).
+2. Download **`Ambo-AI-...-mac-arm64.dmg`** (Apple Silicon M1/M2/M3/M4) or **`Ambo-AI-...-mac-x64.dmg`** (Intel Mac).
 3. Double-click the `.dmg` file and drag **Ambo AI** into your **Applications** folder.
-4. **First launch only:** Right-click **Ambo AI** in Applications → click **Open** → click **Open**.
+4. **First launch only:** Open **Ambo AI** from **Applications** (or Right-click → **Open**). If macOS Sequoia/Sonoma says it cannot verify the developer, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Ambo AI.
 
 ## 2. Optional Tools (Local Transcription & Claude)
 

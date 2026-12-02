@@ -56,14 +56,22 @@ export function getBundledBinDirs(): string[] {
  * apps reliably locate `node`, `claude`, `ffmpeg`, `ffprobe`, and `python3`.
  */
 export function withLocalBinPath(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const home = baseEnv.HOME || process.env.HOME || "";
+  const home = baseEnv.HOME || baseEnv.USERPROFILE || process.env.HOME || process.env.USERPROFILE || "";
+  const appData = baseEnv.APPDATA || process.env.APPDATA || "";
+  const localAppData = baseEnv.LOCALAPPDATA || process.env.LOCALAPPDATA || "";
   const extraDirs = [
     home ? path.join(home, ".local", "bin") : "",
     home ? path.join(home, ".claude", "local") : "",
-    "/opt/homebrew/opt/ffmpeg-full/bin",
-    "/opt/homebrew/bin",
-    "/usr/local/opt/ffmpeg-full/bin",
-    "/usr/local/bin",
+    appData ? path.join(appData, "npm") : "",
+    localAppData ? path.join(localAppData, "Programs", "claude") : "",
+    ...(process.platform !== "win32"
+      ? [
+          "/opt/homebrew/opt/ffmpeg-full/bin",
+          "/opt/homebrew/bin",
+          "/usr/local/opt/ffmpeg-full/bin",
+          "/usr/local/bin",
+        ]
+      : []),
     home ? path.join(home, ".volta", "bin") : "",
     home ? path.join(home, ".npm-global", "bin") : "",
     ...resolveNvmNodeBin(home),

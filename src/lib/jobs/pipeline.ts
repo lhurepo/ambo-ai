@@ -237,20 +237,42 @@ function runCommand(
 }
 
 async function probeMedia(mediaPath: string): Promise<{ durationSec: number; isVideo: boolean }> {
-  const { stdout } = await runCommand(resolveFfprobeBin(), [
-    "-v",
-    "error",
-    "-show_entries",
-    "format=duration:stream=codec_type",
-    "-of",
-    "json",
-    mediaPath,
-  ]);
-  const parsed = JSON.parse(stdout);
-  const durationSec = Math.round(Number(parsed?.format?.duration || 0));
-  const streams = Array.isArray(parsed?.streams) ? parsed.streams : [];
-  const isVideo = streams.some((s: { codec_type?: string }) => s.codec_type === "video");
-  return { durationSec, isVideo };
+  try {
+    const { stdout } = await runCommand(resolveFfprobeBin(), [
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration:stream=codec_type",
+      "-of",
+      "json",
+      mediaPath,
+    ]);
+    const parsed = JSON.parse(stdout);
+    const durationSec = Math.round(Number(parsed?.format?.duration || 0));
+    const streams = Array.isArray(parsed?.streams) ? parsed.streams : [];
+    const isVideo = streams.some((s: { codec_type?: string }) => s.codec_type === "video");
+    return { durationSec, isVideo };
+  } catch {
+    // Fallback to ffmpeg -i when ffprobe cannot run (e.g. Apple Silicon without Rosetta 2)
+    const probe = spawnSync(resolveFfmpegBin(), ["-hide_banner", "-i", mediaPath], {
+      env: buildWorkerEnv(),
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    const out = `${probe.stdout || ""}\n${probe.stderr || ""}`;
+    const durMatch = out.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+    let durationSec = 0;
+    if (durMatch) {
+      durationSec = Math.round(
+        Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])
+      );
+    }
+    const isVideo = /Stream\s+#\d+:\d+[^:]*:\s*Video:/i.test(out);
+    if (!durMatch && probe.error) {
+      throw probe.error;
+    }
+    return { durationSec, isVideo };
+  }
 }
 
 export async function extractDocumentText(filePath: string): Promise<string> {

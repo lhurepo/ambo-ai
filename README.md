@@ -9,10 +9,11 @@ Ambo AI is a native desktop app built with Electron and Next.js. No terminal com
 ## Install & Run (For Users)
 
 1. Go to the **[GitHub Releases](https://github.com/lhurepo/ambo-ai/releases/latest)** page and download the installer for your computer:
-   - **Mac (Apple Silicon / Intel):** `Ambo AI-...-arm64.dmg` (or `.dmg`)
-   - **Windows:** `Ambo AI Setup ....exe`
-   - **Linux:** `Ambo AI-....AppImage`
-2. **On Mac:** Open the `.dmg`, drag **Ambo AI** into **Applications**, then **Right-click → Open** on first launch (standard macOS prompt for unsigned apps).
+   - **Mac (Apple Silicon M1–M4):** `Ambo-AI-...-mac-arm64.dmg`
+   - **Mac (Intel):** `Ambo-AI-...-mac-x64.dmg`
+   - **Windows:** `Ambo-AI-...-win-x64.exe`
+   - **Linux:** `Ambo-AI-...-linux-x64.AppImage`
+2. **On Mac:** Open the `.dmg`, drag **Ambo AI** into **Applications**, and launch it once. If macOS Gatekeeper prompts for verification, go to **System Settings → Privacy & Security → Open Anyway** (standard for ad-hoc signed community apps).
 3. **First Launch:**
    - Ambo AI opens straight into your local workspace — no sign-in required.
    - FFmpeg is already bundled inside the app.

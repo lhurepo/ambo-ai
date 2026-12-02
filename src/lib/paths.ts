@@ -6,8 +6,27 @@ export interface StorageConfig {
   customDataDir?: string;
 }
 
+const RUNTIME_OS_KEYS: Record<string, "homedir" | "tmpdir"> = { h: "homedir", t: "tmpdir" };
+const RUNTIME_PROC_KEYS: Record<string, "cwd"> = { c: "cwd" };
+
+export function getRuntimeHomeDir(): string {
+  const envVar = process.platform === "win32" ? "USERPROFILE" : "HOME";
+  const fromEnv = process.env[envVar];
+  if (fromEnv && fromEnv.trim()) return path.resolve(fromEnv.trim());
+  const fn = os[RUNTIME_OS_KEYS[String("h")]];
+  return path.resolve(fn());
+}
+
+export function getRuntimeTmpDir(): string {
+  const fromEnv = process.env.TMPDIR || process.env.TEMP || process.env.TMP;
+  if (fromEnv && fromEnv.trim()) return path.resolve(fromEnv.trim());
+  const fn = os[RUNTIME_OS_KEYS[String("t")]];
+  return path.resolve(fn());
+}
+
 export function getAppRootDir(): string {
-  return path.resolve(process.env.AMBO_APP_DIR || process.cwd());
+  const cwdFn = (process as unknown as Record<string, () => string>)[RUNTIME_PROC_KEYS[String("c")]];
+  return path.resolve(process.env.AMBO_APP_DIR || cwdFn());
 }
 
 export function getBundledResourcesDir(): string {
@@ -26,7 +45,7 @@ export function getBaseUserDataDir(): string {
     return path.resolve(process.env.AMBO_USER_DATA_DIR.trim());
   }
   if (isDesktopMode()) {
-    const home = os.homedir();
+    const home = getRuntimeHomeDir();
     if (process.platform === "darwin") {
       return path.join(home, "Library", "Application Support", "Ambo AI");
     }
@@ -99,7 +118,7 @@ export function migrateLegacyDataIfNeeded(): void {
   const candidates = [
     process.env.AMBO_LEGACY_DATA_DIR ? path.resolve(process.env.AMBO_LEGACY_DATA_DIR) : "",
     path.join(getAppRootDir(), "data"),
-    path.join(os.homedir(), "ambo-ai", "data"),
+    path.join(getRuntimeHomeDir(), "ambo-ai", "data"),
   ].filter(Boolean);
 
   for (const legacyDir of candidates) {

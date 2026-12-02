@@ -1,10 +1,9 @@
 import fs from "fs";
-import os from "os";
 import path from "path";
-import { getDataDir } from "./paths";
+import { getDataDir, getRuntimeHomeDir, getRuntimeTmpDir } from "./paths";
 
 export function formatHomeDisplayPath(absPath: string): string {
-  const home = os.homedir();
+  const home = getRuntimeHomeDir();
   const clean = path.resolve(absPath);
   if (home && (clean === home || clean.startsWith(home + path.sep))) {
     return "~" + clean.slice(home.length);
@@ -13,9 +12,9 @@ export function formatHomeDisplayPath(absPath: string): string {
 }
 
 export function isPathWithinAllowedExportRoots(absPath: string): boolean {
-  const home = path.resolve(os.homedir());
+  const home = path.resolve(getRuntimeHomeDir());
   const resolved = path.resolve(absPath);
-  const tmpRoot = path.resolve(os.tmpdir());
+  const tmpRoot = path.resolve(getRuntimeTmpDir());
   const dataRoot = path.resolve(getDataDir());
   const allowedRoots = [home, tmpRoot, dataRoot, "/Volumes", "/tmp", "/media", "/mnt"];
   if (process.platform === "win32") {
@@ -45,7 +44,7 @@ export function validateAndResolveExportDir(rawPath: string): {
     throw new Error("Invalid folder path.");
   }
 
-  const home = os.homedir();
+  const home = getRuntimeHomeDir();
   let expanded = trimmed;
   if (expanded === "~") {
     expanded = home;

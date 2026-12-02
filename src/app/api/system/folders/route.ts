@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { execFile, spawnSync } from "child_process";
 import fs from "fs";
-import os from "os";
 import path from "path";
 import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { checkClaudeCliStatus } from "@/lib/ai/provider";
@@ -13,6 +12,7 @@ import {
   saveBufferToExportDir,
   validateAndResolveExportDir,
 } from "@/lib/local-export";
+import { getRuntimeHomeDir } from "@/lib/paths";
 import { safeErrorResponse } from "@/lib/security";
 
 function execFileAsync(
@@ -51,7 +51,7 @@ export async function GET() {
 
     return NextResponse.json({
       platform: process.platform,
-      homeDir: os.homedir(),
+      homeDir: getRuntimeHomeDir(),
       suggestedPdfDir: "~/Downloads",
       suggestedDesktopDir: "~/Desktop/Ambo AI Exports",
       health: {
@@ -154,11 +154,11 @@ export async function POST(req: Request) {
       if (!rawTarget) {
         return NextResponse.json({ error: "Missing path." }, { status: 400 });
       }
-      const home = os.homedir();
+      const home = getRuntimeHomeDir();
       const expanded =
         rawTarget === "~"
           ? home
-          : rawTarget.startsWith("~/")
+          : rawTarget.startsWith("~/") || rawTarget.startsWith("~\\")
             ? path.join(home, rawTarget.slice(2))
             : rawTarget;
       const absTarget = path.resolve(expanded);
