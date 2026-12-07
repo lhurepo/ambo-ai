@@ -215,6 +215,23 @@ async function runRuntimeSmoke(target) {
     assert.ok(detail.clips.length > 0, "Expected sample clips > 0");
     console.log(`[smoke] Sample sermon completed OK (${detail.clips.length} clips)`);
 
+    const mediaRes = await fetch(`${baseUrl}/api/sermons/${sermonId}/media`, {
+      headers: { Range: "bytes=0-1023" },
+    });
+    assert.strictEqual(mediaRes.status, 206, `Expected HTTP 206 Range media stream, got ${mediaRes.status}`);
+    console.log("[smoke] Sample media Range streaming OK (206)");
+
+    const editedText = "## Smoke Test Edited Overview\n\nVerified SQLite persistence.";
+    const editRes = await fetch(`${baseUrl}/api/sermons/${sermonId}/assets/regenerate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ assetType: "overview", manualContent: editedText }),
+    });
+    assert.strictEqual(editRes.status, 200, "Manual asset edit failed");
+    const afterEdit = await (await fetch(`${baseUrl}/api/sermons/${sermonId}`)).json();
+    assert.strictEqual(afterEdit.assets.overview, editedText, "Edited asset did not persist");
+    console.log("[smoke] Manual edit persistence OK");
+
     const pdfRes = await fetch(`${baseUrl}/api/sermons/${sermonId}/pdf`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

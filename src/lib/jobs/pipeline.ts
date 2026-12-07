@@ -61,23 +61,86 @@ function getLegacyVenvBin(): string {
     : path.join(root, "python-worker", ".venv", "bin", "python");
 }
 
-function getSystemPythonCandidate(): string | null {
+interface PythonCandidate {
+  cmd: string;
+  preArgs: string[];
+  major: number;
+  minor: number;
+}
+
+function probePythonVersion(
+  cmd: string,
+  preArgs: string[],
+  env: NodeJS.ProcessEnv
+): { major: number; minor: number } | null {
+  try {
+    if (path.isAbsolute(cmd) && !fs.existsSync(cmd)) return null;
+    const res = spawnSync(
+      cmd,
+      [...preArgs, "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+      { env, encoding: "utf8", timeout: 4000 }
+    );
+    if (res.status !== 0) return null;
+    const match = (res.stdout || "").trim().match(/^(\d+)\.(\d+)$/);
+    if (!match) return null;
+    return { major: Number(match[1]), minor: Number(match[2]) };
+  } catch {
+    return null;
+  }
+}
+
+function isPreferredPythonVersion(major: number, minor: number): boolean {
+  // faster-whisper's onnxruntime & av wheels support Python 3.11–3.14 on macOS/Windows/Linux
+  return major === 3 && minor >= 11 && minor <= 14;
+}
+
+function getSystemPythonCandidate(): PythonCandidate | null {
   const env = buildWorkerEnv();
-  const candidates =
+  const specs: Array<{ cmd: string; preArgs: string[] }> =
     process.platform === "win32"
-      ? ["python", "python3", "py"]
-      : ["python3", "python", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"];
-  for (const cand of candidates) {
-    const res = spawnSync(cand, ["-c", "import sys; print(sys.version_info[0])"], {
-      env,
-      encoding: "utf8",
-      timeout: 4000,
-    });
-    if (res.status === 0 && (res.stdout || "").trim() === "3") {
-      return cand;
+      ? [
+          { cmd: "py", preArgs: ["-3.12"] },
+          { cmd: "py", preArgs: ["-3.13"] },
+          { cmd: "py", preArgs: ["-3.11"] },
+          { cmd: "py", preArgs: ["-3.14"] },
+          { cmd: "python", preArgs: [] },
+          { cmd: "python3", preArgs: [] },
+          { cmd: "py", preArgs: ["-3"] },
+        ]
+      : [
+          { cmd: "python3.12", preArgs: [] },
+          { cmd: "python3.13", preArgs: [] },
+          { cmd: "python3.11", preArgs: [] },
+          { cmd: "python3.14", preArgs: [] },
+          { cmd: "/opt/homebrew/bin/python3.12", preArgs: [] },
+          { cmd: "/opt/homebrew/bin/python3.13", preArgs: [] },
+          { cmd: "/opt/homebrew/bin/python3.11", preArgs: [] },
+          { cmd: "/opt/homebrew/bin/python3.14", preArgs: [] },
+          { cmd: "/opt/homebrew/opt/python@3.12/libexec/bin/python", preArgs: [] },
+          { cmd: "/opt/homebrew/opt/python@3.13/libexec/bin/python", preArgs: [] },
+          { cmd: "/opt/homebrew/opt/python@3.11/libexec/bin/python", preArgs: [] },
+          { cmd: "/usr/local/bin/python3.12", preArgs: [] },
+          { cmd: "/usr/local/bin/python3.13", preArgs: [] },
+          { cmd: "/usr/local/bin/python3.11", preArgs: [] },
+          { cmd: "python3", preArgs: [] },
+          { cmd: "/opt/homebrew/bin/python3", preArgs: [] },
+          { cmd: "/usr/local/bin/python3", preArgs: [] },
+          { cmd: "python", preArgs: [] },
+        ];
+
+  let fallback: PythonCandidate | null = null;
+  for (const spec of specs) {
+    const ver = probePythonVersion(spec.cmd, spec.preArgs, env);
+    if (!ver || ver.major !== 3) continue;
+    const candidate: PythonCandidate = { ...spec, ...ver };
+    if (isPreferredPythonVersion(ver.major, ver.minor)) {
+      return candidate;
+    }
+    if (!fallback) {
+      fallback = candidate;
     }
   }
-  return null;
+  return fallback;
 }
 
 export function resolvePythonBin(requiredModule?: string): string {
@@ -153,14 +216,59 @@ export async function ensurePythonWorkerEnv(
 
     onStatus?.("Preparing local Python transcription & video tools (one-time setup)...");
 
-    if (!fs.existsSync(venvPy)) {
-      fs.mkdirSync(path.dirname(venvDir), { recursive: true });
-      await runCommand(sysPy, ["-m", "venv", venvDir], env);
+    if (fs.existsSync(venvPy)) {
+      const existingVer = probePythonVersion(venvPy, [], env);
+      if (
+        existingVer &&
+        !isPreferredPythonVersion(existingVer.major, existingVer.minor) &&
+        isPreferredPythonVersion(sysPy.major, sysPy.minor)
+      ) {
+        fs.rmSync(venvDir, { recursive: true, force: true });
+      }
     }
 
-    onStatus?.("Installing local AI transcription packages (faster-whisper, yt-dlp)...");
+    if (!fs.existsSync(venvPy)) {
+      fs.mkdirSync(path.dirname(venvDir), { recursive: true });
+      await runCommand(sysPy.cmd, [...sysPy.preArgs, "-m", "venv", venvDir], env);
+    }
+
+    onStatus?.(
+      `Installing local AI transcription packages (Python ${sysPy.major}.${sysPy.minor})...`
+    );
     await runCommand(venvPy, ["-m", "pip", "install", "--upgrade", "pip"], env).catch(() => {});
-    await runCommand(venvPy, ["-m", "pip", "install", "-r", reqPath], env);
+
+    try {
+      await runCommand(venvPy, ["-m", "pip", "install", "-r", reqPath], env);
+    } catch (batchErr) {
+      // Fallback: install packages one by one so a wheel conflict in one optional package
+      // never blocks yt-dlp, OpenCV clip rendering, or document extraction.
+      const lines = fs
+        .readFileSync(reqPath, "utf8")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("#"));
+      for (const spec of lines) {
+        await runCommand(venvPy, ["-m", "pip", "install", spec], env).catch(() => {});
+      }
+
+      const verifyMod = requiredModule || "faster_whisper";
+      const modCheck = spawnSync(venvPy, ["-c", `import ${verifyMod}`], {
+        env,
+        encoding: "utf8",
+        timeout: 6000,
+      });
+      if (modCheck.status !== 0) {
+        const hint =
+          !isPreferredPythonVersion(sysPy.major, sysPy.minor)
+            ? ` Detected Python ${sysPy.major}.${sysPy.minor}; please install Python 3.12 (e.g. brew install python@3.12) and retry.`
+            : "";
+        throw new Error(
+          `Could not install required Python module "${verifyMod}".${hint} Details: ${
+            batchErr instanceof Error ? batchErr.message : String(batchErr)
+          }`
+        );
+      }
+    }
 
     return venvPy;
   })();

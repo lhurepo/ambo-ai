@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -43,6 +44,7 @@ def main() -> None:
         elif d.get("status") == "finished":
             emit(99, "Finalizing YouTube video...")
 
+    bundled_bin = os.environ.get("AMBO_BIN_DIR", "").strip()
     ydl_opts = {
         "noplaylist": True,
         "max_filesize": MAX_BYTES,
@@ -53,6 +55,7 @@ def main() -> None:
         "no_warnings": True,
         "noprogress": True,
         "progress_hooks": [progress_hook],
+        **({"ffmpeg_location": bundled_bin} if bundled_bin and Path(bundled_bin).exists() else {}),
     }
 
     emit(2, "Connecting to YouTube...")

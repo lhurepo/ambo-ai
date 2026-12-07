@@ -10,6 +10,60 @@ import { resolveFfmpegBin, withLocalBinPath } from "@/lib/env-path";
 import { startSermonPipeline } from "@/lib/jobs/pipeline";
 import { getUploadsDir } from "@/lib/paths";
 import { safeErrorResponse } from "@/lib/security";
+import type { TranscriptSegment } from "@/lib/types";
+
+function buildSampleSegments(): { speechText: string; segments: TranscriptSegment[]; durationSec: number } {
+  const sentences: Array<{ start: number; end: number; text: string }> = [
+    {
+      start: 0.2,
+      end: 3.4,
+      text: "Good morning church. Today we are looking at what Jesus promises when life feels overwhelming.",
+    },
+    {
+      start: 3.5,
+      end: 7.8,
+      text: "In Matthew chapter eleven verse twenty eight, Jesus says, Come to me, all you who are weary and burdened, and I will give you rest.",
+    },
+    {
+      start: 7.9,
+      end: 11.6,
+      text: "Notice he does not say come to me when you have everything figured out. He invites us right in the middle of our exhaustion.",
+    },
+    {
+      start: 11.7,
+      end: 15.2,
+      text: "Remember Romans chapter eight verse twenty eight, that in all things God works for the good of those who love him.",
+    },
+    {
+      start: 15.3,
+      end: 18.0,
+      text: "God does not waste your waiting season. Here is your practical step this week.",
+    },
+    {
+      start: 18.1,
+      end: 21.8,
+      text: "Take ten quiet minutes each morning before checking your phone, open the Psalms, and surrender one worry to God in prayer.",
+    },
+  ];
+
+  const segments: TranscriptSegment[] = sentences.map((s, segIdx) => {
+    const rawWords = s.text.split(/\s+/).filter(Boolean);
+    const step = (s.end - s.start) / Math.max(1, rawWords.length);
+    const words = rawWords.map((word, idx) => ({
+      id: `w-${segIdx}-${idx}`,
+      word,
+      start: Number((s.start + idx * step).toFixed(2)),
+      end: Number((s.start + (idx + 1) * step).toFixed(2)),
+    }));
+    return { id: segIdx, start: s.start, end: s.end, text: s.text, words };
+  });
+
+  return {
+    speechText: sentences.map((s) => s.text).join(" "),
+    segments,
+    durationSec: 22,
+  };
+}
 
 export async function POST() {
   try {
@@ -23,15 +77,10 @@ export async function POST() {
 
     const speechPath = path.join(workDir, "sample_speech.txt");
     const mediaPath = path.join(workDir, "media_peace_in_the_storm.mp4");
+    const thumbPath = path.join(workDir, "thumb.jpg");
     const manuscriptPath = path.join(workDir, "manuscript_peace_in_the_storm.txt");
 
-    const speechText =
-      "Good morning church. Today we are looking at what Jesus promises when life feels overwhelming. " +
-      "In Matthew chapter eleven verse twenty eight, Jesus says, Come to me, all you who are weary and burdened, and I will give you rest. " +
-      "Notice he does not say come to me when you have everything figured out. He invites us right in the middle of our exhaustion. " +
-      "Remember Romans chapter eight verse twenty eight, that in all things God works for the good of those who love him. " +
-      "God does not waste your waiting season. Here is your practical step this week. " +
-      "Take ten quiet minutes each morning before checking your phone, open the Psalms, and surrender one worry to God in prayer.";
+    const { speechText, segments: sampleSegments, durationSec } = buildSampleSegments();
 
     fs.writeFileSync(speechPath, speechText, "utf8");
     fs.writeFileSync(
@@ -116,9 +165,17 @@ export async function POST() {
       if (fs.existsSync(macAudioPath)) {
         fs.rmSync(macAudioPath, { force: true });
       }
+      if (mediaCreated) {
+        spawnSync(
+          ffmpegBin,
+          ["-y", "-ss", "2", "-i", mediaPath, "-frames:v", "1", "-q:v", "3", thumbPath],
+          { env, encoding: "utf8" }
+        );
+      }
     }
 
     const now = Date.now();
+    const hasThumb = mediaCreated && fs.existsSync(thumbPath);
     db.insert(sermons)
       .values({
         id: sermonId,
@@ -131,14 +188,16 @@ export async function POST() {
         sourceType: mediaCreated ? "both" : "manuscript",
         status: "queued",
         progress: 5,
-        progressMessage: mediaCreated
-          ? "Sample sermon ready — starting transcription..."
-          : "Sample sermon manuscript ready — generating study guides...",
+        progressMessage: "Sample sermon ready — generating study guides and clips...",
         mediaPath: mediaCreated ? mediaPath : null,
         mediaMime: mediaCreated ? "video/mp4" : null,
         mediaFileName: mediaCreated ? "peace_in_the_storm.mp4" : null,
+        thumbnailPath: hasThumb ? thumbPath : null,
         manuscriptPath,
         manuscriptFileName: "peace_in_the_storm_notes.txt",
+        transcriptText: speechText,
+        segmentsJson: JSON.stringify(sampleSegments),
+        durationSec: mediaCreated ? durationSec : 0,
         isVideo: mediaCreated ? 1 : 0,
         createdAt: now,
         updatedAt: now,

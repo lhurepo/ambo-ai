@@ -17,24 +17,27 @@ jobs:
         include:
           - os: macos-latest
             platformFlag: --mac
+            dirFlags: --mac --arm64 --x64 --dir --publish never
           - os: windows-latest
             platformFlag: --win
+            dirFlags: --win --dir --publish never
           - os: ubuntu-latest
             platformFlag: --linux
+            dirFlags: --linux --dir --publish never
 
     runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11
 
@@ -46,7 +49,7 @@ jobs:
 
       - name: Unpack & Smoke Test Packaged App
         run: |
-          pnpm exec electron-builder ${{ matrix.platformFlag }} --dir --publish never
+          pnpm exec electron-builder ${{ matrix.dirFlags }}
           node scripts/smoke-test-packaged.mjs
 
       - name: Package & Publish to GitHub Releases
