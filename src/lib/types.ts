@@ -365,7 +365,7 @@ export interface FaceTrackData {
   fps: number;
   duration: number;
   trackerVersion?: number;
-  points: { t: number; centerX: number; centerY: number; detected: boolean }[];
+  points: { t: number; centerX: number; centerY: number; zoom?: number; detected: boolean }[];
 }
 
 export const ASSET_TYPES = [

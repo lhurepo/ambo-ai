@@ -379,14 +379,24 @@ export function ClipStudio({
     return clipWords.slice(chunkStart, chunkStart + 4);
   }, [clipWords, playTimeSec]);
 
-  const currentCenterX = useMemo(() => {
-    if (!style.facialTracking || !faceTrack?.points?.length) return 50;
+  const currentFrameTransform = useMemo(() => {
+    if (!style.facialTracking || !faceTrack?.points?.length) {
+      return { enabled: false as const };
+    }
     const pts = faceTrack.points;
     let interpCx = pts[0].centerX || 0.5;
+    let interpCy = pts[0].centerY || 0.4;
+    let interpZoom = pts[0].zoom ?? 1.15;
+
     if (playTimeSec <= pts[0].t) {
       interpCx = pts[0].centerX || 0.5;
+      interpCy = pts[0].centerY || 0.4;
+      interpZoom = pts[0].zoom ?? 1.15;
     } else if (playTimeSec >= pts[pts.length - 1].t) {
-      interpCx = pts[pts.length - 1].centerX || 0.5;
+      const last = pts[pts.length - 1];
+      interpCx = last.centerX || 0.5;
+      interpCy = last.centerY || 0.4;
+      interpZoom = last.zoom ?? 1.15;
     } else {
       let lo = 0;
       let hi = pts.length - 1;
@@ -400,18 +410,30 @@ export function ClipStudio({
       const span = b.t - a.t;
       const u = span > 1e-4 ? (playTimeSec - a.t) / span : 0;
       interpCx = (a.centerX || 0.5) + ((b.centerX || 0.5) - (a.centerX || 0.5)) * u;
+      interpCy = (a.centerY || 0.4) + ((b.centerY || 0.4) - (a.centerY || 0.4)) * u;
+      const az = a.zoom ?? 1.15;
+      const bz = b.zoom ?? 1.15;
+      interpZoom = az + (bz - az) * u;
     }
 
     const srcRatio = (faceTrack.width || 16) / Math.max(1, faceTrack.height || 9);
     const targetRatio =
       style.aspectRatio === "9:16" ? 9 / 16 : style.aspectRatio === "1:1" ? 1 : 16 / 9;
-    if (srcRatio <= targetRatio * 1.01) {
-      return 50;
-    }
-    const cropWFrac = targetRatio / srcRatio;
-    const denom = Math.max(1e-4, 1 - cropWFrac);
-    const pct = ((interpCx - cropWFrac / 2) / denom) * 100;
-    return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
+    const wRel = srcRatio >= targetRatio ? srcRatio / targetRatio : 1;
+    const hRel = srcRatio >= targetRatio ? 1 : targetRatio / srcRatio;
+    const zoom = Math.max(1, Math.min(1.8, interpZoom));
+    const cropWFrac = 1 / (wRel * zoom);
+    const cropHFrac = 1 / (hRel * zoom);
+    const x0 = Math.max(0, Math.min(1 - cropWFrac, interpCx - cropWFrac / 2));
+    const y0 = Math.max(0, Math.min(1 - cropHFrac, interpCy - 0.3 * cropHFrac));
+
+    return {
+      enabled: true as const,
+      widthPct: Math.round(wRel * zoom * 10000) / 100,
+      heightPct: Math.round(hRel * zoom * 10000) / 100,
+      leftPct: Math.round(-(x0 * wRel * zoom * 100) * 100) / 100,
+      topPct: Math.round(-(y0 * hRel * zoom * 100) * 100) / 100,
+    };
   }, [style.facialTracking, style.aspectRatio, faceTrack, playTimeSec]);
 
   const persistStyle = async (next: CaptionSettings, applyToAll = false) => {
@@ -1499,10 +1521,25 @@ export function ClipStudio({
                       src={mediaUrl}
                       playsInline
                       onEnded={() => setIsPlaying(false)}
-                      className={`h-full w-full object-cover ${
-                        isPlaying ? "" : "transition-[object-position] duration-150"
-                      }`}
-                      style={{ objectPosition: `${currentCenterX}% 45%` }}
+                      className={
+                        currentFrameTransform.enabled
+                          ? `absolute max-w-none max-h-none ${
+                              isPlaying ? "" : "transition-[left,top,width,height] duration-150"
+                            }`
+                          : `h-full w-full object-cover ${
+                              isPlaying ? "" : "transition-[object-position] duration-150"
+                            }`
+                      }
+                      style={
+                        currentFrameTransform.enabled
+                          ? {
+                              width: `${currentFrameTransform.widthPct}%`,
+                              height: `${currentFrameTransform.heightPct}%`,
+                              left: `${currentFrameTransform.leftPct}%`,
+                              top: `${currentFrameTransform.topPct}%`,
+                            }
+                          : { objectPosition: "50% 45%" }
+                      }
                     />
                   ) : (
                     <div className="flex h-full w-full flex-col items-center justify-center bg-[#1D3519] p-6 text-center">
@@ -2302,7 +2339,7 @@ export function ClipStudio({
                   />
                   <ToggleRow
                     label="Face Framing"
-                    hint="Keep speaker centered"
+                    hint="Follow speaker & natural zoom"
                     checked={style.facialTracking}
                     onChange={(v) => persistStyle({ ...style, facialTracking: v })}
                   />
@@ -2325,9 +2362,9 @@ export function ClipStudio({
                     <div className="min-w-0">
                       <p className="font-medium text-[#0D1F28]">Fixed-camera speaker tracking</p>
                       <p className="text-[11px] text-[#4E6470]">
-                        {faceTrack?.trackerVersion === 2
-                          ? "Active speaker framing ready (v2)"
-                          : "Re-scan video with improved speaker tracking"}
+                        {(faceTrack?.trackerVersion ?? 0) >= 3
+                          ? "Active speaker follow & zoom ready (v3)"
+                          : "Re-scan video with improved speaker tracking & zoom"}
                       </p>
                     </div>
                     <button

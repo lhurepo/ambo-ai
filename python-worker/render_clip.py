@@ -468,6 +468,7 @@ class SpeakerTracker:
                     "t": round(float(t_sec), 3),
                     "centerX": self.last_x,
                     "centerY": self.last_y,
+                    "faceH": round(h / float(max(1, self.det_h)), 4),
                     "confidence": float(min(1.0, score)),
                     "detected": True,
                     "source": "face",
@@ -504,7 +505,7 @@ class SpeakerTracker:
                     continue
 
                 cx = (bx + bw / 2.0) / float(self.det_w)
-                cy = (by + 0.25 * bh) / float(self.det_h)
+                cy = (by + 0.18 * bh) / float(self.det_h)
                 aspect = bh / float(max(1, bw))
 
                 mot_ratio = (
@@ -563,6 +564,7 @@ class SpeakerTracker:
                     "t": round(float(t_sec), 3),
                     "centerX": self.last_x,
                     "centerY": self.last_y,
+                    "bodyH": round(bh / float(max(1, self.det_h)), 4),
                     "confidence": 0.65,
                     "detected": True,
                     "source": "motion",
@@ -626,24 +628,16 @@ def smooth_speaker_trajectory(
     out_h: int,
 ) -> list[dict]:
     if not raw_points:
-        return [{"t": 0.0, "centerX": 0.5, "centerY": 0.42, "detected": False}]
+        return [{"t": 0.0, "centerX": 0.5, "centerY": 0.40, "zoom": 1.15, "detected": False}]
 
     n = len(raw_points)
     ts = [float(p.get("t", 0.0)) for p in raw_points]
     xs = [float(p.get("centerX", 0.5)) for p in raw_points]
-    ys = [float(p.get("centerY", 0.42)) for p in raw_points]
+    ys = [float(p.get("centerY", 0.40)) for p in raw_points]
     det = [bool(p.get("detected", False)) for p in raw_points]
 
     crop_w, _, _, _ = compute_crop_box(max(1, src_w), max(1, src_h), max(1, out_w), max(1, out_h), 0.5)
     crop_w_norm = crop_w / float(max(1, src_w))
-    if crop_w_norm >= 0.99:
-        return [
-            {"t": round(ts[i], 3), "centerX": 0.5, "centerY": round(ys[i], 4), "detected": det[i]}
-            for i in range(n)
-        ]
-
-    min_cx = crop_w_norm / 2.0
-    max_cx = 1.0 - crop_w_norm / 2.0
 
     # 1. Outlier rejection for isolated 1-2 frame detection glitches
     for i in range(1, n - 1):
@@ -714,11 +708,68 @@ def smooth_speaker_trajectory(
         return out_v
 
     s_x = _gauss_smooth(med_xs, 0.35)
-    s_y = _gauss_smooth(med_ys, 0.45)
+    s_y = _gauss_smooth(med_ys, 0.70)
 
-    # 4. Bidirectional virtual gimbal with deadband + guaranteed inner-40% safe-zone invariant
-    dead_r = 0.06 * crop_w_norm
-    safe_r = 0.20 * crop_w_norm
+    # 4. Natural, speaker-scale-aware dynamic zoom trajectory
+    if src_h >= 1800:
+        max_zoom_res = 1.70
+    elif src_h >= 960:
+        max_zoom_res = 1.52
+    elif src_h >= 650:
+        max_zoom_res = 1.34
+    else:
+        max_zoom_res = 1.22
+
+    is_wide_out = crop_w_norm >= 0.95
+    max_zoom = min(max_zoom_res, 1.24) if is_wide_out else max_zoom_res
+    min_zoom = 1.0 if is_wide_out else 1.04
+
+    face_hs = [
+        float(raw_points[i]["faceH"])
+        for i in range(n)
+        if det[i] and isinstance(raw_points[i].get("faceH"), (int, float)) and float(raw_points[i]["faceH"]) > 0.01
+    ]
+    body_hs = [
+        float(raw_points[i]["bodyH"])
+        for i in range(n)
+        if det[i] and isinstance(raw_points[i].get("bodyH"), (int, float)) and float(raw_points[i]["bodyH"]) > 0.05
+    ]
+
+    if face_hs:
+        med_fh = float(np.median(face_hs))
+        base_zoom = max(min_zoom, min(max_zoom - 0.12, 0.15 / max(0.04, med_fh)))
+    elif body_hs:
+        med_bh = float(np.median(body_hs))
+        base_zoom = max(1.14 if not is_wide_out else 1.06, min(max_zoom - 0.12, 0.68 / max(0.25, med_bh)))
+    else:
+        base_zoom = 1.08 if is_wide_out else min(1.24, max_zoom - 0.10)
+
+    if is_wide_out:
+        base_zoom = min(base_zoom, 1.12)
+
+    raw_speeds: list[float] = []
+    for i in range(n):
+        lo_i = max(0, i - 1)
+        hi_i = min(n - 1, i + 1)
+        dt_sp = max(0.1, ts[hi_i] - ts[lo_i])
+        raw_speeds.append(abs(s_x[hi_i] - s_x[lo_i]) / dt_sp)
+    speeds = _gauss_smooth(raw_speeds, 0.65)
+
+    total_dur = max(4.0, ts[-1] - ts[0]) if n >= 2 else 8.0
+    period = max(8.0, min(16.0, total_dur * 1.15))
+    breath_amp = 0.07 if is_wide_out else 0.13
+
+    raw_z: list[float] = []
+    for i in range(n):
+        walk_pullback = min(0.14, max(0.0, (speeds[i] - 0.03) * 0.95))
+        t_rel = ts[i] - ts[0]
+        breath = breath_amp * (0.5 * (1.0 - math.cos(2.0 * math.pi * t_rel / period)))
+        raw_z.append(base_zoom - 0.04 + breath - walk_pullback)
+
+    z_smooth = _gauss_smooth(raw_z, 0.85)
+    zs = [max(min_zoom, min(max_zoom, float(zv))) for zv in z_smooth]
+
+    # 5. Bidirectional virtual gimbal with zoom-aware deadband + guaranteed inner-40% safe-zone invariant
     max_speed = 0.48
     follow_gain = 4.5
 
@@ -731,6 +782,9 @@ def smooth_speaker_trajectory(
             dt = max(0.02, abs(ts[idx] - prev_t))
             prev_t = ts[idx]
             target = s_x[idx]
+            eff_w = crop_w_norm / max(1.0, zs[idx])
+            dead_r = 0.06 * eff_w
+            safe_r = 0.20 * eff_w
             err = target - pos
             if abs(err) > dead_r:
                 excess = err - math.copysign(dead_r, err)
@@ -750,23 +804,28 @@ def smooth_speaker_trajectory(
     bwd = _gimbal_pass(list(range(n - 1, -1, -1)))
     cam_x = [0.5 * (fwd[i] + bwd[i]) for i in range(n)]
 
-    # Re-enforce guaranteed safe-zone invariant after bidirectional averaging
+    # Re-enforce zoom-aware guaranteed safe-zone invariant after bidirectional averaging
     for i in range(n):
-        if cam_x[i] < s_x[i] - safe_r:
-            cam_x[i] = s_x[i] - safe_r
-        elif cam_x[i] > s_x[i] + safe_r:
-            cam_x[i] = s_x[i] + safe_r
+        safe_r_i = 0.20 * (crop_w_norm / max(1.0, zs[i]))
+        if cam_x[i] < s_x[i] - safe_r_i:
+            cam_x[i] = s_x[i] - safe_r_i
+        elif cam_x[i] > s_x[i] + safe_r_i:
+            cam_x[i] = s_x[i] + safe_r_i
 
     cam_x = _gauss_smooth(cam_x, 0.18)
 
     smoothed = []
     for i in range(n):
-        cx = max(min_cx, min(max_cx, cam_x[i]))
-        cy = max(0.15, min(0.85, s_y[i]))
+        eff_w = crop_w_norm / max(1.0, zs[i])
+        min_cx_i = eff_w / 2.0
+        max_cx_i = 1.0 - eff_w / 2.0
+        cx = max(min_cx_i, min(max_cx_i, cam_x[i]))
+        cy = max(0.15, min(0.75, s_y[i]))
         smoothed.append({
             "t": round(ts[i], 3),
             "centerX": round(float(cx), 4),
             "centerY": round(float(cy), 4),
+            "zoom": round(float(zs[i]), 4),
             "detected": det[i],
         })
     return smoothed
@@ -863,6 +922,106 @@ def build_dynamic_crop_x_expr(
 
     expr = f"clip({_tree_expr(0, len(segments) - 1)},0,{max_x})"
     return f"w={crop_w}:h={crop_h}:x='{expr}':y={crop_y}"
+
+
+def _build_piecewise_tree_expr(
+    raw_tv: list[tuple[float, float]],
+    tol: float,
+    max_segs: int = 48,
+    decimals: int = 4,
+) -> str:
+    if not raw_tv:
+        return "0"
+    dedup: list[tuple[float, float]] = []
+    for t_val, v_val in raw_tv:
+        t_c = max(0.0, float(t_val))
+        v_c = float(v_val)
+        if dedup and abs(t_c - dedup[-1][0]) < 0.01:
+            dedup[-1] = (t_c, v_c)
+        else:
+            dedup.append((t_c, v_c))
+
+    vals = [v for _, v in dedup]
+    if len(dedup) < 2 or max(vals) - min(vals) < tol * 0.6:
+        return f"{float(np.median(vals)):.{decimals}f}"
+
+    cur_tol = tol
+    simp = _rdp_simplify(dedup, cur_tol)
+    while len(simp) > max_segs + 1 and cur_tol < tol * 8.0:
+        cur_tol *= 1.35
+        simp = _rdp_simplify(dedup, cur_tol)
+    if len(simp) > max_segs + 1:
+        idxs = np.linspace(0, len(simp) - 1, max_segs + 1, dtype=int)
+        simp = [simp[int(i)] for i in idxs]
+
+    segments: list[tuple[float, float, float, float]] = []
+    for i in range(len(simp) - 1):
+        t0, v0 = simp[i]
+        t1, v1 = simp[i + 1]
+        if t1 > t0 + 0.005:
+            segments.append((t0, v0, t1, v1))
+
+    if not segments:
+        return f"{simp[0][1]:.{decimals}f}"
+
+    def _leaf(seg: tuple[float, float, float, float]) -> str:
+        t0, v0, t1, v1 = seg
+        if abs(v1 - v0) < tol * 0.25:
+            return f"{v0:.{decimals}f}"
+        dt = max(0.01, t1 - t0)
+        return f"({v0:.{decimals}f}+{(v1 - v0):.{decimals}f}*clip((t-{t0:.3f})/{dt:.3f},0,1))"
+
+    def _tree(lo: int, hi: int) -> str:
+        if lo == hi:
+            return _leaf(segments[lo])
+        mid = (lo + hi) // 2
+        t_split = segments[mid][2]
+        return f"if(lt(t,{t_split:.3f}),{_tree(lo, mid)},{_tree(mid + 1, hi)})"
+
+    return _tree(0, len(segments) - 1)
+
+
+def build_dynamic_pan_zoom_filter(
+    points: list[dict],
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+) -> str:
+    if not points:
+        crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, 0.5)
+        return f"setpts=PTS-STARTPTS,crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"
+
+    zs = [max(1.0, min(1.8, float(p.get("zoom", 1.0)))) for p in points]
+    max_z = max(zs) if zs else 1.0
+    if max_z <= 1.015:
+        return f"setpts=PTS-STARTPTS,crop={build_dynamic_crop_x_expr(points, src_w, src_h, out_w, out_h)}"
+
+    work_h = max(2, min(src_h, 1280) // 2 * 2)
+    work_w = max(2, int(round(src_w * (work_h / float(max(1, src_h))))) // 2 * 2)
+    crop_w, crop_h, _, _ = compute_crop_box(work_w, work_h, out_w, out_h, 0.5)
+
+    zoom_tv = [(float(p.get("t", 0.0)), max(1.0, min(1.8, float(p.get("zoom", 1.0))))) for p in points]
+    cx_tv = [(float(p.get("t", 0.0)), max(0.0, min(1.0, float(p.get("centerX", 0.5))))) for p in points]
+    cy_tv = [(float(p.get("t", 0.0)), max(0.0, min(1.0, float(p.get("centerY", 0.40))))) for p in points]
+
+    zoom_expr = f"clip({_build_piecewise_tree_expr(zoom_tv, 0.008, 48, 4)},1.0,1.8)"
+    cx_expr = f"clip({_build_piecewise_tree_expr(cx_tv, 0.003, 48, 4)},0.0,1.0)"
+    cy_expr = f"clip({_build_piecewise_tree_expr(cy_tv, 0.004, 48, 4)},0.0,1.0)"
+
+    head_frac = 0.30
+    dyn_w_expr = f"max({crop_w},trunc({work_w}*({zoom_expr})/2)*2)"
+    dyn_h_expr = f"max({crop_h},trunc({work_h}*({zoom_expr})/2)*2)"
+    scale_part = (
+        f"scale=w='{dyn_w_expr}':"
+        f"h='{dyn_h_expr}':eval=frame:flags=bilinear"
+    )
+    crop_part = (
+        f"crop=w={crop_w}:h={crop_h}:"
+        f"x='clip(({cx_expr})*({dyn_w_expr})-{crop_w / 2.0:.1f},0,({dyn_w_expr})-{crop_w})':"
+        f"y='clip(({cy_expr})*({dyn_h_expr})-{head_frac * crop_h:.1f},0,({dyn_h_expr})-{crop_h})'"
+    )
+    return f"setpts=PTS-STARTPTS,{scale_part},{crop_part}"
 
 
 def track_speaker_clip(
@@ -1031,7 +1190,7 @@ def track_faces(video_path: str, output_path: str) -> None:
         "height": height,
         "fps": round(fps, 3),
         "duration": round(duration, 3),
-        "trackerVersion": 2,
+        "trackerVersion": 3,
         "points": smoothed,
     }
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1403,9 +1562,7 @@ def render_clip(args: argparse.Namespace) -> None:
 
     crop_filter = ""
     if has_video and src_w > 0 and src_h > 0:
-        src_ratio = src_w / float(src_h)
-        target_ratio = out_w / float(out_h)
-        if facial_tracking and src_ratio > target_ratio * 1.02:
+        if facial_tracking:
             clip_points = track_speaker_clip(
                 args.input, start_sec, end_sec, src_w, src_h, out_w, out_h, seed_track_points=seed_pts
             )
@@ -1414,19 +1571,15 @@ def render_clip(args: argparse.Namespace) -> None:
                     {
                         "t": max(0.0, float(p["t"]) - start_sec),
                         "centerX": float(p.get("centerX", 0.5)),
-                        "centerY": float(p.get("centerY", 0.42)),
+                        "centerY": float(p.get("centerY", 0.40)),
                         "detected": bool(p.get("detected", False)),
                     }
                     for p in seed_pts
                 ]
                 clip_points = smooth_speaker_trajectory(shifted, src_w, src_h, out_w, out_h)
-            crop_args = build_dynamic_crop_x_expr(clip_points, src_w, src_h, out_w, out_h)
-            crop_filter = f"setpts=PTS-STARTPTS,crop={crop_args}"
+            crop_filter = build_dynamic_pan_zoom_filter(clip_points, src_w, src_h, out_w, out_h)
         else:
-            center_x = 0.5
-            if facial_tracking and seed_pts:
-                center_x = float(np.median([float(p.get("centerX", 0.5)) for p in seed_pts]))
-            crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
+            crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, 0.5)
             crop_filter = f"setpts=PTS-STARTPTS,crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"
 
     out_path = Path(args.output)
@@ -1773,13 +1926,19 @@ def render_thumbnail(args: argparse.Namespace) -> None:
         track_data = json.loads(Path(args.face_track_json).read_text(encoding="utf-8"))
         track_points = track_data.get("points", [])
 
-    def _interp_track_x(t_val: float) -> float:
+    def _interp_track_point(t_val: float) -> tuple[float, float, float]:
         if not track_points:
-            return 0.5
+            return 0.5, 0.40, 1.15 if facial_tracking else 1.0
         best = min(track_points, key=lambda p: abs(float(p.get("t", 0.0)) - t_val))
-        return float(best.get("centerX", 0.5))
+        return (
+            float(best.get("centerX", 0.5)),
+            float(best.get("centerY", 0.40)),
+            float(best.get("zoom", 1.18)),
+        )
 
-    center_x = _interp_track_x(start_sec + dur_sec * 0.45) if facial_tracking else 0.5
+    center_x, center_y, thumb_zoom = _interp_track_point(start_sec + dur_sec * 0.45)
+    if not facial_tracking:
+        center_x, center_y, thumb_zoom = 0.5, 0.45, 1.0
     fonts_dir = Path(args.fonts_dir) if args.fonts_dir else Path(os.getcwd()) / "data" / "fonts"
 
     base_img: Image.Image | None = None
@@ -1793,6 +1952,8 @@ def render_thumbnail(args: argparse.Namespace) -> None:
         best_score = -1.0
         best_frame = None
         best_frame_cx: float | None = None
+        best_frame_cy: float | None = None
+        best_frame_fh: float | None = None
         best_t = start_sec + dur_sec * 0.45
 
         if cap.isOpened():
@@ -1809,12 +1970,16 @@ def render_thumbnail(args: argparse.Namespace) -> None:
                 sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
                 face_bonus = 0.0
                 frame_cx: float | None = None
+                frame_cy: float | None = None
+                frame_fh: float | None = None
                 if yunet is not None:
                     try:
                         _, dets = yunet.detect(small)
                         if dets is not None and len(dets) > 0:
                             top_f = max(dets, key=lambda d: float(d[2]) * float(d[3]))
                             frame_cx = (float(top_f[0]) + float(top_f[2]) / 2.0) / float(det_w)
+                            frame_cy = (float(top_f[1]) + float(top_f[3]) / 2.0) / float(det_h)
+                            frame_fh = float(top_f[3]) / float(det_h)
                             face_bonus = 200.0
                     except Exception:
                         pass
@@ -1823,12 +1988,16 @@ def render_thumbnail(args: argparse.Namespace) -> None:
                     if len(faces) > 0:
                         fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
                         frame_cx = (float(fx) + float(fw) / 2.0) / float(det_w)
+                        frame_cy = (float(fy) + float(fh) / 2.0) / float(det_h)
+                        frame_fh = float(fh) / float(det_h)
                         face_bonus = 180.0
                 score = sharp + face_bonus
                 if score > best_score:
                     best_score = score
                     best_frame = frame
                     best_frame_cx = frame_cx
+                    best_frame_cy = frame_cy
+                    best_frame_fh = frame_fh
                     best_t = t
             cap.release()
 
@@ -1852,11 +2021,23 @@ def render_thumbnail(args: argparse.Namespace) -> None:
 
         if best_frame is not None:
             if facial_tracking:
-                if best_frame_cx is not None:
-                    center_x = best_frame_cx
-                else:
-                    center_x = _interp_track_x(best_t)
-            crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
+                tx, ty, tz = _interp_track_point(best_t)
+                center_x = best_frame_cx if best_frame_cx is not None else tx
+                center_y = best_frame_cy if best_frame_cy is not None else ty
+                thumb_zoom = tz
+                if best_frame_fh and best_frame_fh > 0.01:
+                    max_z = 1.48 if src_h >= 960 else (1.30 if src_h >= 650 else 1.20)
+                    thumb_zoom = max(thumb_zoom, min(max_z, 0.15 / max(0.04, best_frame_fh)))
+            else:
+                thumb_zoom = 1.0
+
+            base_cw, base_ch, _, _ = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
+            crop_w = max(2, int(round(base_cw / max(1.0, thumb_zoom))) // 2 * 2)
+            crop_h = max(2, int(round(base_ch / max(1.0, thumb_zoom))) // 2 * 2)
+            crop_w = min(src_w, crop_w)
+            crop_h = min(src_h, crop_h)
+            crop_x = int(max(0, min(src_w - crop_w, round(center_x * src_w - crop_w / 2.0))))
+            crop_y = int(max(0, min(src_h - crop_h, round(center_y * src_h - 0.30 * crop_h))))
             cropped = best_frame[crop_y : crop_y + crop_h, crop_x : crop_x + crop_w]
             resized = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
             rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
