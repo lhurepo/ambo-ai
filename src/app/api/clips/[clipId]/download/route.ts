@@ -7,7 +7,7 @@ import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
 import { copyFileToExportDir } from "@/lib/local-export";
 import { renderClipMp4 } from "@/lib/jobs/pipeline";
 import { resolveStoredDataFilePath } from "@/lib/paths";
-import { safeErrorResponse } from "@/lib/security";
+import { classifyRenderError } from "@/lib/render-errors";
 
 export async function GET(
   req: Request,
@@ -76,6 +76,19 @@ export async function GET(
       },
     });
   } catch (err) {
-    return safeErrorResponse(err, "Could not download clip.");
+    console.error("[Clip Download Error]", err);
+    const classified = classifyRenderError(err);
+    const status =
+      classified.code === "MEDIA_OFFLINE"
+        ? 404
+        : classified.code === "MEDIA_ACCESS_DENIED"
+          ? 403
+          : classified.code === "EXPORT_DIR_ERROR"
+            ? 400
+            : 500;
+    return NextResponse.json(
+      { error: classified.message, code: classified.code, detail: classified.detail },
+      { status }
+    );
   }
 }

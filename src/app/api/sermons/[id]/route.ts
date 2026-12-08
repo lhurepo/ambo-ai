@@ -62,8 +62,24 @@ export async function GET(
     .all()
     .map((c) => {
       const resolvedClip = resolveStoredDataFilePath(c.renderedPath);
+      let clipTrack = null;
+      try {
+        const trackPath = path.join(getRendersDir(id), `${c.id}.track.json`);
+        if (fs.existsSync(trackPath)) {
+          const parsedTrack = JSON.parse(fs.readFileSync(trackPath, "utf8"));
+          if (
+            Math.abs(Number(parsedTrack?.startMs ?? -1) - c.startMs) <= 100 &&
+            Math.abs(Number(parsedTrack?.endMs ?? -1) - c.endMs) <= 100 &&
+            Array.isArray(parsedTrack?.points) &&
+            parsedTrack.points.length > 0
+          ) {
+            clipTrack = parsedTrack;
+          }
+        }
+      } catch {}
       return {
         ...c,
+        clipTrack,
         renderedPath:
           resolvedClip && fs.existsSync(resolvedClip) ? resolvedClip : c.renderedPath,
         captionSettings: (() => {

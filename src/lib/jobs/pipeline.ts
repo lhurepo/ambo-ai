@@ -28,9 +28,14 @@ import {
   resolveStoredDataFilePath,
 } from "../paths";
 import { decryptSecret, assertSafeDataPath, assertSafeMediaReadPath } from "../security";
+import { classifyRenderError } from "../render-errors";
 import type {
   AudioSignalsData,
   CaptionSettings,
+  ClipFocusPoint,
+  ClipTrackData,
+  ClipTrackingMode,
+  ClipZoomLevel,
   FaceTrackData,
   LlmProvider,
   TranscriptSegment,
@@ -418,7 +423,7 @@ function runCommand(
       settled = true;
       cleanup();
       if (code === 0) resolve({ stdout, stderr });
-      else reject(new Error(`${cmd} exited ${code}: ${stderr.slice(-500)}`));
+      else reject(new Error(`${cmd} exited ${code}: ${stderr.slice(-1400)}`));
     });
     child.on("error", (err) => {
       if (settled) return;
@@ -1324,6 +1329,10 @@ export async function renderClipMp4(clipId: string): Promise<string> {
     if (fs.existsSync(trackPath)) {
       args.push("--face-track-json", trackPath);
     }
+    const clipTrackPath = assertSafeDataPath(path.join(renderDir, `${clipId}.track.json`));
+    if (fs.existsSync(clipTrackPath)) {
+      args.push("--clip-track-json", clipTrackPath);
+    }
 
     await runCommand(renderPy, args);
 
@@ -1339,13 +1348,22 @@ export async function renderClipMp4(clipId: string): Promise<string> {
     emitSermonEvent(sermon.id, { type: "clip", clipId, renderStatus: "completed" });
     return outFile;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const classified = classifyRenderError(err);
     db.update(clips)
-      .set({ renderStatus: "error", renderError: msg, updatedAt: Date.now() })
+      .set({ renderStatus: "error", renderError: classified.message, updatedAt: Date.now() })
       .where(eq(clips.id, clipId))
       .run();
-    emitSermonEvent(sermon.id, { type: "clip", clipId, renderStatus: "error", error: msg });
-    throw err;
+    emitSermonEvent(sermon.id, {
+      type: "clip",
+      clipId,
+      renderStatus: "error",
+      error: classified.message,
+      code: classified.code,
+    });
+    const wrapped = new Error(classified.message) as Error & { code?: string; detail?: string };
+    wrapped.code = classified.code;
+    wrapped.detail = classified.detail;
+    throw wrapped;
   }
 }
 
@@ -1403,9 +1421,158 @@ export async function renderClipThumbnailJpg(clipId: string): Promise<string> {
   if (fs.existsSync(trackPath)) {
     args.push("--face-track-json", trackPath);
   }
+  const clipTrackPath = assertSafeDataPath(path.join(renderDir, `${clipId}.track.json`));
+  if (fs.existsSync(clipTrackPath)) {
+    args.push("--clip-track-json", clipTrackPath);
+  }
 
   await runCommand(renderPy, args);
   return outFile;
+}
+
+export async function trackClipSpeaker(
+  clipId: string,
+  opts?: {
+    focusPoint?: ClipFocusPoint | null;
+    trackingMode?: ClipTrackingMode;
+    zoomLevel?: ClipZoomLevel;
+  }
+): Promise<ClipTrackData> {
+  ensureDbInitialized();
+  const clip = db.select().from(clips).where(eq(clips.id, clipId)).get();
+  if (!clip) throw new Error("Clip not found");
+
+  const sermon = db.select().from(sermons).where(eq(sermons.id, clip.sermonId)).get();
+  if (!sermon) throw new Error("Sermon not found");
+  if (!sermon.isVideo) throw new Error("Speaker tracking requires a video sermon.");
+
+  const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
+  if (!resolvedMedia || !fs.existsSync(resolvedMedia)) {
+    throw new Error(
+      sermon.mediaStorageMode === "linked"
+        ? "External media file is offline. Reconnect your external drive and try again."
+        : "Source media file not found for this sermon"
+    );
+  }
+  const safeMediaPath = assertSafeMediaReadPath(resolvedMedia);
+
+  let currentSettings = { ...DEFAULT_CAPTION_SETTINGS };
+  try {
+    currentSettings = {
+      ...DEFAULT_CAPTION_SETTINGS,
+      ...JSON.parse(clip.captionSettingsJson || "{}"),
+    };
+  } catch {}
+
+  const nextSettings: CaptionSettings = {
+    ...currentSettings,
+    facialTracking: true,
+    ...(opts?.trackingMode ? { trackingMode: opts.trackingMode } : {}),
+    ...(opts?.zoomLevel ? { zoomLevel: opts.zoomLevel } : {}),
+    ...(opts && "focusPoint" in opts ? { focusPoint: opts.focusPoint ?? null } : {}),
+  };
+
+  const trackingMode: ClipTrackingMode = nextSettings.trackingMode || "auto";
+  const zoomLevel: ClipZoomLevel = nextSettings.zoomLevel || "auto";
+  const focusPoint = nextSettings.focusPoint ?? null;
+
+  db.update(clips)
+    .set({
+      captionSettingsJson: JSON.stringify(nextSettings),
+      renderStatus: "pending",
+      renderError: null,
+      updatedAt: Date.now(),
+    })
+    .where(eq(clips.id, clipId))
+    .run();
+
+  const renderDir = assertSafeDataPath(getRendersDir(sermon.id));
+  fs.mkdirSync(renderDir, { recursive: true });
+  const styleFile = assertSafeDataPath(path.join(renderDir, `${clipId}.style.json`));
+  const clipTrackOut = assertSafeDataPath(path.join(renderDir, `${clipId}.track.json`));
+  fs.writeFileSync(styleFile, JSON.stringify(nextSettings), "utf8");
+
+  const renderPy = await ensurePythonWorkerEnv("cv2");
+  const renderScript = path.join(getPythonWorkerScriptsDir(), "render_clip.py");
+  const args = [
+    renderScript,
+    "--mode",
+    "track_clip",
+    "--input",
+    safeMediaPath,
+    "--output",
+    clipTrackOut,
+    "--start-ms",
+    String(clip.startMs),
+    "--end-ms",
+    String(clip.endMs),
+    "--style-json",
+    styleFile,
+    "--tracking-mode",
+    trackingMode,
+    "--zoom-level",
+    zoomLevel,
+  ];
+  if (focusPoint) {
+    args.push("--focus-json", JSON.stringify(focusPoint));
+  }
+  const faceTrackPath = path.join(getUploadsDir(sermon.id), "face_track.json");
+  if (fs.existsSync(faceTrackPath)) {
+    args.push("--face-track-json", faceTrackPath);
+  }
+
+  await runCommand(renderPy, args);
+  if (!fs.existsSync(clipTrackOut)) {
+    throw new Error("Clip speaker tracking did not produce track output.");
+  }
+  const parsed = JSON.parse(fs.readFileSync(clipTrackOut, "utf8")) as ClipTrackData;
+  emitSermonEvent(sermon.id, { type: "clip", clipId, renderStatus: "pending" });
+  return parsed;
+}
+
+export async function detectFrameFaces(
+  sermonId: string,
+  atMs: number
+): Promise<{
+  width: number;
+  height: number;
+  faces: Array<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    cx: number;
+    cy: number;
+    score: number;
+  }>;
+}> {
+  ensureDbInitialized();
+  const sermon = db.select().from(sermons).where(eq(sermons.id, sermonId)).get();
+  if (!sermon) throw new Error("Sermon not found");
+  if (!sermon.isVideo) return { width: 1280, height: 720, faces: [] };
+
+  const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
+  if (!resolvedMedia || !fs.existsSync(resolvedMedia)) {
+    throw new Error(
+      sermon.mediaStorageMode === "linked"
+        ? "External media file is offline. Reconnect your external drive and try again."
+        : "Source media file not found for this sermon"
+    );
+  }
+  const safeMediaPath = assertSafeMediaReadPath(resolvedMedia);
+  const renderPy = await ensurePythonWorkerEnv("cv2");
+  const renderScript = path.join(getPythonWorkerScriptsDir(), "render_clip.py");
+  const { stdout } = await runCommand(renderPy, [
+    renderScript,
+    "--mode",
+    "detect_frame",
+    "--input",
+    safeMediaPath,
+    "--at-ms",
+    String(Math.max(0, Math.round(atMs))),
+  ]);
+  const line = stdout.trim().split(/\r?\n/).pop() || "{}";
+  return JSON.parse(line);
 }
 
 async function drainClipRenderQueue(): Promise<void> {

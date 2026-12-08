@@ -1,13 +1,14 @@
 import { NextResponse } from "next/server";
 import fs from "fs";
+import path from "path";
 import { and, eq } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { aiSettings, clips, sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
 import { ensureClipMetadata } from "@/lib/ai/clip-scoring";
-import { resolveStoredDataFilePath } from "@/lib/paths";
+import { getRendersDir, resolveStoredDataFilePath } from "@/lib/paths";
 import { DEFAULT_CAPTION_SETTINGS, type AudioSignalsData } from "@/lib/types";
-import { isValidUuid, safeErrorResponse } from "@/lib/security";
+import { assertSafeDataPath, isValidUuid, safeErrorResponse } from "@/lib/security";
 
 export async function PATCH(
   req: Request,
@@ -63,6 +64,10 @@ export async function PATCH(
     }
 
     if (updates.startMs !== undefined || updates.endMs !== undefined) {
+      try {
+        const staleTrack = assertSafeDataPath(path.join(getRendersDir(sermon.id), `${clipId}.track.json`));
+        fs.rmSync(staleTrack, { force: true });
+      } catch {}
       const nextMeta = ensureClipMetadata(
         clip.metadataJson,
         {
@@ -148,6 +153,12 @@ export async function DELETE(
 
   const resolvedRendered = resolveStoredDataFilePath(clip.renderedPath);
   if (resolvedRendered) fs.rmSync(resolvedRendered, { force: true });
+  try {
+    const renderDir = assertSafeDataPath(getRendersDir(sermon.id));
+    for (const suffix of [".track.json", ".words.json", ".style.json", "_cover.jpg"]) {
+      fs.rmSync(assertSafeDataPath(path.join(renderDir, `${clipId}${suffix}`)), { force: true });
+    }
+  } catch {}
   db.delete(clips).where(eq(clips.id, clipId)).run();
   return NextResponse.json({ ok: true });
 }

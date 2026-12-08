@@ -308,6 +308,153 @@ def _load_haar_cascades():
     return frontal, profile
 
 
+def _extract_hsv_hist(frame_bgr: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> np.ndarray | None:
+    h_img, w_img = frame_bgr.shape[:2]
+    ax0 = max(0, min(w_img, int(x0)))
+    ax1 = max(0, min(w_img, int(x1)))
+    ay0 = max(0, min(h_img, int(y0)))
+    ay1 = max(0, min(h_img, int(y1)))
+    if ax1 - ax0 < 8 or ay1 - ay0 < 8:
+        return None
+    hsv = cv2.cvtColor(frame_bgr[ay0:ay1, ax0:ax1], cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [18, 16], [0, 180, 0, 256])
+    cv2.normalize(hist, hist, 0, 255, cv2.NORM_MINMAX)
+    return hist
+
+
+def _hist_similarity(h1: np.ndarray | None, h2: np.ndarray | None) -> float:
+    if h1 is None or h2 is None:
+        return 0.5
+    try:
+        corr = float(cv2.compareHist(h1, h2, cv2.HISTCMP_CORREL))
+        return max(0.0, min(1.0, (corr + 1.0) * 0.5))
+    except Exception:
+        return 0.5
+
+
+def _extract_mouth_patch(frame_bgr: np.ndarray, face: dict) -> np.ndarray | None:
+    h_img, w_img = frame_bgr.shape[:2]
+    fx, fy, fw, fh = face["x"], face["y"], face["w"], face["h"]
+    mouth = face.get("mouth")
+    if mouth and len(mouth) == 2:
+        (mx0, my0), (mx1, my1) = mouth
+        mcx = 0.5 * (mx0 + mx1)
+        mcy = 0.5 * (my0 + my1)
+        mw = max(12.0, abs(mx1 - mx0) * 1.45, fw * 0.42)
+        mh = max(8.0, fh * 0.28)
+        rx0 = int(round(mcx - mw * 0.5))
+        rx1 = int(round(mcx + mw * 0.5))
+        ry0 = int(round(mcy - mh * 0.5))
+        ry1 = int(round(mcy + mh * 0.5))
+    else:
+        rx0 = int(round(fx + fw * 0.24))
+        rx1 = int(round(fx + fw * 0.76))
+        ry0 = int(round(fy + fh * 0.58))
+        ry1 = int(round(fy + fh * 0.90))
+    rx0 = max(0, min(w_img, rx0))
+    rx1 = max(0, min(w_img, rx1))
+    ry0 = max(0, min(h_img, ry0))
+    ry1 = max(0, min(h_img, ry1))
+    if rx1 - rx0 < 6 or ry1 - ry0 < 4:
+        return None
+    patch = cv2.cvtColor(frame_bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2GRAY)
+    patch = cv2.resize(patch, (24, 16), interpolation=cv2.INTER_AREA)
+    return cv2.equalizeHist(patch)
+
+
+def _detect_faces_detailed(
+    frame_small: np.ndarray,
+    gray: np.ndarray,
+    det_w: int,
+    det_h: int,
+    yunet,
+    frontal,
+    profile,
+) -> list[dict]:
+    faces: list[dict] = []
+    if yunet is not None:
+        try:
+            _, dets = yunet.detect(frame_small)
+            if dets is not None:
+                for d in dets:
+                    x, y, w, h = float(d[0]), float(d[1]), float(d[2]), float(d[3])
+                    sc = float(d[14]) if len(d) > 14 else 0.75
+                    if w >= 12 and h >= 12:
+                        mouth = (
+                            ((float(d[10]), float(d[11])), (float(d[12]), float(d[13])))
+                            if len(d) >= 14
+                            else None
+                        )
+                        faces.append({
+                            "x": x,
+                            "y": y,
+                            "w": w,
+                            "h": h,
+                            "cx": (x + w / 2.0) / float(max(1, det_w)),
+                            "cy": (y + h / 2.0) / float(max(1, det_h)),
+                            "score": sc,
+                            "mouth": mouth,
+                        })
+        except Exception:
+            pass
+        if faces:
+            return faces
+
+    if frontal is not None:
+        try:
+            for x, y, w, h in frontal.detectMultiScale(
+                gray, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
+            ):
+                fx, fy, fw, fh = float(x), float(y), float(w), float(h)
+                faces.append({
+                    "x": fx,
+                    "y": fy,
+                    "w": fw,
+                    "h": fh,
+                    "cx": (fx + fw / 2.0) / float(max(1, det_w)),
+                    "cy": (fy + fh / 2.0) / float(max(1, det_h)),
+                    "score": 0.75,
+                    "mouth": None,
+                })
+        except Exception:
+            pass
+    if not faces and profile is not None:
+        try:
+            for x, y, w, h in profile.detectMultiScale(
+                gray, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
+            ):
+                fx, fy, fw, fh = float(x), float(y), float(w), float(h)
+                faces.append({
+                    "x": fx,
+                    "y": fy,
+                    "w": fw,
+                    "h": fh,
+                    "cx": (fx + fw / 2.0) / float(max(1, det_w)),
+                    "cy": (fy + fh / 2.0) / float(max(1, det_h)),
+                    "score": 0.70,
+                    "mouth": None,
+                })
+            if not faces:
+                flipped = cv2.flip(gray, 1)
+                for x, y, w, h in profile.detectMultiScale(
+                    flipped, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
+                ):
+                    fx, fy, fw, fh = float(det_w - x - w), float(y), float(w), float(h)
+                    faces.append({
+                        "x": fx,
+                        "y": fy,
+                        "w": fw,
+                        "h": fh,
+                        "cx": (fx + fw / 2.0) / float(max(1, det_w)),
+                        "cy": (fy + fh / 2.0) / float(max(1, det_h)),
+                        "score": 0.68,
+                        "mouth": None,
+                    })
+        except Exception:
+            pass
+    return faces
+
+
 class SpeakerTracker:
     """Multi-signal speaker tracker tuned for fixed-camera landscape sermon videos."""
 
@@ -354,44 +501,10 @@ class SpeakerTracker:
             cv2.normalize(self.torso_hist, self.torso_hist, 0, 255, cv2.NORM_MINMAX)
 
     def _detect_faces(self, frame_small: np.ndarray, gray: np.ndarray) -> list[tuple[float, float, float, float, float]]:
-        faces: list[tuple[float, float, float, float, float]] = []
-        if self.yunet is not None:
-            try:
-                _, dets = self.yunet.detect(frame_small)
-                if dets is not None:
-                    for d in dets:
-                        x, y, w, h = float(d[0]), float(d[1]), float(d[2]), float(d[3])
-                        sc = float(d[14]) if len(d) > 14 else 0.75
-                        if w >= 12 and h >= 12:
-                            faces.append((x, y, w, h, sc))
-            except Exception:
-                pass
-            if faces:
-                return faces
-
-        if self.frontal is not None:
-            try:
-                for x, y, w, h in self.frontal.detectMultiScale(
-                    gray, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
-                ):
-                    faces.append((float(x), float(y), float(w), float(h), 0.75))
-            except Exception:
-                pass
-        if not faces and self.profile is not None:
-            try:
-                for x, y, w, h in self.profile.detectMultiScale(
-                    gray, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
-                ):
-                    faces.append((float(x), float(y), float(w), float(h), 0.70))
-                if not faces:
-                    flipped = cv2.flip(gray, 1)
-                    for x, y, w, h in self.profile.detectMultiScale(
-                        flipped, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
-                    ):
-                        faces.append((float(self.det_w - x - w), float(y), float(w), float(h), 0.68))
-            except Exception:
-                pass
-        return faces
+        detailed = _detect_faces_detailed(
+            frame_small, gray, self.det_w, self.det_h, self.yunet, self.frontal, self.profile
+        )
+        return [(f["x"], f["y"], f["w"], f["h"], f["score"]) for f in detailed]
 
     def _advance_gray(self, gray: np.ndarray) -> None:
         self.prev_prev_gray = self.prev_gray
@@ -446,7 +559,19 @@ class SpeakerTracker:
                         -((cx - self.last_x) ** 2) / (2.0 * sigma_x * sigma_x)
                     )
 
-                score = det_score * (0.4 + min(1.6, math.sqrt(area_norm) * 14.0)) * stage_y_weight * motion_bonus * continuity_bonus
+                hist_bonus = 1.0
+                if self.torso_hist is not None:
+                    cand_t_hist = _extract_hsv_hist(
+                        frame_small,
+                        int(x - 0.3 * w),
+                        int(y + 1.1 * h),
+                        int(x + 1.3 * w),
+                        int(y + 3.2 * h),
+                    )
+                    t_sim = _hist_similarity(self.torso_hist, cand_t_hist)
+                    hist_bonus = 0.45 + 1.15 * t_sim
+
+                score = det_score * (0.4 + min(1.6, math.sqrt(area_norm) * 14.0)) * stage_y_weight * motion_bonus * continuity_bonus * hist_bonus
                 if score > best_score:
                     best_score = score
                     best_face = (x, y, w, h, cx, cy, score)
@@ -626,9 +751,11 @@ def smooth_speaker_trajectory(
     src_h: int,
     out_w: int,
     out_h: int,
+    zoom_level: str = "auto",
 ) -> list[dict]:
     if not raw_points:
-        return [{"t": 0.0, "centerX": 0.5, "centerY": 0.40, "zoom": 1.15, "detected": False}]
+        z_def = 1.0 if zoom_level == "off" else (1.30 if zoom_level == "closer" else 1.15)
+        return [{"t": 0.0, "centerX": 0.5, "centerY": 0.40, "zoom": z_def, "detected": False}]
 
     n = len(raw_points)
     ts = [float(p.get("t", 0.0)) for p in raw_points]
@@ -747,27 +874,33 @@ def smooth_speaker_trajectory(
     if is_wide_out:
         base_zoom = min(base_zoom, 1.12)
 
-    raw_speeds: list[float] = []
-    for i in range(n):
-        lo_i = max(0, i - 1)
-        hi_i = min(n - 1, i + 1)
-        dt_sp = max(0.1, ts[hi_i] - ts[lo_i])
-        raw_speeds.append(abs(s_x[hi_i] - s_x[lo_i]) / dt_sp)
-    speeds = _gauss_smooth(raw_speeds, 0.65)
+    if zoom_level == "closer":
+        base_zoom = min(max_zoom, base_zoom + 0.15)
 
-    total_dur = max(4.0, ts[-1] - ts[0]) if n >= 2 else 8.0
-    period = max(8.0, min(16.0, total_dur * 1.15))
-    breath_amp = 0.07 if is_wide_out else 0.13
+    if zoom_level == "off":
+        zs = [1.0] * n
+    else:
+        raw_speeds: list[float] = []
+        for i in range(n):
+            lo_i = max(0, i - 1)
+            hi_i = min(n - 1, i + 1)
+            dt_sp = max(0.1, ts[hi_i] - ts[lo_i])
+            raw_speeds.append(abs(s_x[hi_i] - s_x[lo_i]) / dt_sp)
+        speeds = _gauss_smooth(raw_speeds, 0.65)
 
-    raw_z: list[float] = []
-    for i in range(n):
-        walk_pullback = min(0.14, max(0.0, (speeds[i] - 0.03) * 0.95))
-        t_rel = ts[i] - ts[0]
-        breath = breath_amp * (0.5 * (1.0 - math.cos(2.0 * math.pi * t_rel / period)))
-        raw_z.append(base_zoom - 0.04 + breath - walk_pullback)
+        total_dur = max(4.0, ts[-1] - ts[0]) if n >= 2 else 8.0
+        period = max(8.0, min(16.0, total_dur * 1.15))
+        breath_amp = 0.07 if is_wide_out else 0.13
 
-    z_smooth = _gauss_smooth(raw_z, 0.85)
-    zs = [max(min_zoom, min(max_zoom, float(zv))) for zv in z_smooth]
+        raw_z: list[float] = []
+        for i in range(n):
+            walk_pullback = min(0.14, max(0.0, (speeds[i] - 0.03) * 0.95))
+            t_rel = ts[i] - ts[0]
+            breath = breath_amp * (0.5 * (1.0 - math.cos(2.0 * math.pi * t_rel / period)))
+            raw_z.append(base_zoom - 0.04 + breath - walk_pullback)
+
+        z_smooth = _gauss_smooth(raw_z, 0.85)
+        zs = [max(min_zoom, min(max_zoom, float(zv))) for zv in z_smooth]
 
     # 5. Bidirectional virtual gimbal with zoom-aware deadband + guaranteed inner-40% safe-zone invariant
     max_speed = 0.48
@@ -969,7 +1102,7 @@ def _build_piecewise_tree_expr(
         if abs(v1 - v0) < tol * 0.25:
             return f"{v0:.{decimals}f}"
         dt = max(0.01, t1 - t0)
-        return f"({v0:.{decimals}f}+{(v1 - v0):.{decimals}f}*clip((t-{t0:.3f})/{dt:.3f},0,1))"
+        return f"({v0:.{decimals}f}{(v1 - v0):+.{decimals}f}*clip((t-{t0:.3f})/{dt:.3f},0,1))"
 
     def _tree(lo: int, hi: int) -> str:
         if lo == hi:
@@ -1001,27 +1134,672 @@ def build_dynamic_pan_zoom_filter(
     work_w = max(2, int(round(src_w * (work_h / float(max(1, src_h))))) // 2 * 2)
     crop_w, crop_h, _, _ = compute_crop_box(work_w, work_h, out_w, out_h, 0.5)
 
-    zoom_tv = [(float(p.get("t", 0.0)), max(1.0, min(1.8, float(p.get("zoom", 1.0))))) for p in points]
-    cx_tv = [(float(p.get("t", 0.0)), max(0.0, min(1.0, float(p.get("centerX", 0.5))))) for p in points]
-    cy_tv = [(float(p.get("t", 0.0)), max(0.0, min(1.0, float(p.get("centerY", 0.40))))) for p in points]
-
-    zoom_expr = f"clip({_build_piecewise_tree_expr(zoom_tv, 0.008, 48, 4)},1.0,1.8)"
-    cx_expr = f"clip({_build_piecewise_tree_expr(cx_tv, 0.003, 48, 4)},0.0,1.0)"
-    cy_expr = f"clip({_build_piecewise_tree_expr(cy_tv, 0.004, 48, 4)},0.0,1.0)"
-
     head_frac = 0.30
+    zoom_tv: list[tuple[float, float]] = []
+    px_x_tv: list[tuple[float, float]] = []
+    px_y_tv: list[tuple[float, float]] = []
+
+    for p in points:
+        t_val = max(0.0, float(p.get("t", 0.0)))
+        z_val = max(1.0, min(1.8, float(p.get("zoom", 1.0))))
+        cx = max(0.0, min(1.0, float(p.get("centerX", 0.5))))
+        cy = max(0.0, min(1.0, float(p.get("centerY", 0.40))))
+        cur_w = max(crop_w, int(work_w * z_val // 2) * 2)
+        cur_h = max(crop_h, int(work_h * z_val // 2) * 2)
+        max_px_x = max(0, cur_w - crop_w - 4)
+        max_px_y = max(0, cur_h - crop_h - 4)
+        px_x = max(0.0, min(float(max_px_x), cx * cur_w - crop_w / 2.0))
+        px_y = max(0.0, min(float(max_px_y), cy * cur_h - head_frac * crop_h))
+        zoom_tv.append((t_val, z_val))
+        px_x_tv.append((t_val, px_x))
+        px_y_tv.append((t_val, px_y))
+
+    zoom_expr = f"clip({_build_piecewise_tree_expr(zoom_tv, 0.010, 20, 4)},1.0,1.8)"
+    x_px_expr = _build_piecewise_tree_expr(px_x_tv, 2.5, 32, 1)
+    y_px_expr = _build_piecewise_tree_expr(px_y_tv, 2.5, 16, 1)
+
     dyn_w_expr = f"max({crop_w},trunc({work_w}*({zoom_expr})/2)*2)"
     dyn_h_expr = f"max({crop_h},trunc({work_h}*({zoom_expr})/2)*2)"
-    scale_part = (
-        f"scale=w='{dyn_w_expr}':"
-        f"h='{dyn_h_expr}':eval=frame:flags=bilinear"
-    )
-    crop_part = (
-        f"crop=w={crop_w}:h={crop_h}:"
-        f"x='clip(({cx_expr})*({dyn_w_expr})-{crop_w / 2.0:.1f},0,({dyn_w_expr})-{crop_w})':"
-        f"y='clip(({cy_expr})*({dyn_h_expr})-{head_frac * crop_h:.1f},0,({dyn_h_expr})-{crop_h})'"
-    )
+    scale_part = f"scale=w='{dyn_w_expr}':h='{dyn_h_expr}':eval=frame:flags=bilinear"
+    crop_part = f"crop=w={crop_w}:h={crop_h}:x='max(0,{x_px_expr})':y='max(0,{y_px_expr})'"
     return f"setpts=PTS-STARTPTS,{scale_part},{crop_part}"
+
+
+def _extract_foreground_blobs(
+    gray: np.ndarray,
+    prev_gray: np.ndarray | None,
+    prev_prev_gray: np.ndarray | None,
+    bg_gray: np.ndarray | None,
+    det_w: int,
+    det_h: int,
+    morph_open: np.ndarray,
+    morph_close: np.ndarray,
+) -> tuple[list[dict], np.ndarray | None]:
+    fg_mot = None
+    if prev_gray is not None:
+        d1 = (cv2.absdiff(gray, prev_gray) > 14).astype(np.uint8) * 255
+        if prev_prev_gray is not None:
+            d2 = (cv2.absdiff(gray, prev_prev_gray) > 14).astype(np.uint8) * 255
+            d2_dil = cv2.dilate(d2, morph_open, iterations=1)
+            fg_mot = cv2.bitwise_and(d1, d2_dil)
+        else:
+            fg_mot = d1
+    fg_bg = (cv2.absdiff(gray, bg_gray) > 18).astype(np.uint8) * 255 if bg_gray is not None else None
+
+    fg_combined = None
+    if fg_mot is not None and fg_bg is not None:
+        fg_combined = cv2.bitwise_or(fg_mot, fg_bg)
+    elif fg_bg is not None:
+        fg_combined = fg_bg
+    elif fg_mot is not None:
+        fg_combined = fg_mot
+
+    blobs: list[dict] = []
+    if fg_combined is None:
+        return blobs, fg_mot
+
+    mask = cv2.morphologyEx(fg_combined, cv2.MORPH_OPEN, morph_open)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, morph_close)
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    frame_area = float(max(1, det_w * det_h))
+
+    for lbl in range(1, num_labels):
+        bx, by, bw, bh, area = [int(v) for v in stats[lbl]]
+        if area < 0.0008 * frame_area or area > 0.35 * frame_area:
+            continue
+        if bw < 8 or bh < 16:
+            continue
+        cx = (bx + bw / 2.0) / float(det_w)
+        cy = (by + 0.18 * bh) / float(det_h)
+        aspect = bh / float(max(1, bw))
+        mot_ratio = (
+            float(np.mean(fg_mot[by : by + bh, bx : bx + bw] > 0))
+            if fg_mot is not None
+            else 0.05
+        )
+        if aspect < 0.75 and mot_ratio < 0.02:
+            continue
+        blobs.append({
+            "bx": bx,
+            "by": by,
+            "bw": bw,
+            "bh": bh,
+            "area": area,
+            "cx": cx,
+            "cy": cy,
+            "aspect": aspect,
+            "mot_ratio": mot_ratio,
+        })
+    return blobs, fg_mot
+
+
+def _track_clip_multiperson(
+    frames: list[np.ndarray],
+    sample_fps: float,
+    det_w: int,
+    det_h: int,
+    bg_gray: np.ndarray,
+    seed_x: float | None = None,
+) -> list[dict]:
+    yunet = _create_yunet(det_w, det_h)
+    frontal, profile = _load_haar_cascades() if yunet is None else (None, None)
+    morph_open = np.ones((3, 3), np.uint8)
+    morph_close = np.ones((21, 9), np.uint8)
+
+    tracks: list[dict] = []
+    next_id = 1
+    prev_gray: np.ndarray | None = None
+    prev_prev_gray: np.ndarray | None = None
+    grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
+
+    for idx, frame in enumerate(frames):
+        gray = grays[idx]
+        t_sec = idx / sample_fps
+        blobs, fg_mot = _extract_foreground_blobs(
+            gray, prev_gray, prev_prev_gray, bg_gray, det_w, det_h, morph_open, morph_close
+        )
+        faces = _detect_faces_detailed(frame, gray, det_w, det_h, yunet, frontal, profile)
+
+        # Prepare appearance histograms & gesture energy for each face
+        face_infos = []
+        for f in faces:
+            fx, fy, fw, fh = f["x"], f["y"], f["w"], f["h"]
+            f_hist = _extract_hsv_hist(frame, int(fx), int(fy), int(fx + fw), int(fy + fh))
+            t_hist = _extract_hsv_hist(
+                frame,
+                int(fx - 0.3 * fw),
+                int(fy + 1.1 * fh),
+                int(fx + 1.3 * fw),
+                int(fy + 3.2 * fh),
+            )
+            gest = 0.0
+            if fg_mot is not None:
+                gx0 = max(0, int(round(fx - 0.5 * fw)))
+                gx1 = min(det_w, int(round(fx + 1.5 * fw)))
+                gy0 = max(0, int(round(fy)))
+                gy1 = min(det_h, int(round(fy + 3.5 * fh)))
+                if gx1 > gx0 and gy1 > gy0:
+                    gest = float(np.mean(fg_mot[gy0:gy1, gx0:gx1] > 0))
+            mouth_patch = _extract_mouth_patch(frame, f)
+            face_infos.append({
+                "face": f,
+                "f_hist": f_hist,
+                "t_hist": t_hist,
+                "gest": gest,
+                "mouth_patch": mouth_patch,
+            })
+
+        active_tracks = [tr for tr in tracks if idx - tr["last_idx"] <= int(round(3.0 * sample_fps))]
+        pairs: list[tuple[float, int, int]] = []
+        for ti, tr in enumerate(active_tracks):
+            dt_missed = max(0.2, (idx - tr["last_idx"]) / sample_fps)
+            gate_x = min(0.28, 0.10 + 0.05 * dt_missed)
+            for fi, finfo in enumerate(face_infos):
+                dx = abs(finfo["face"]["cx"] - tr["last_cx"])
+                if dx > gate_x:
+                    continue
+                sp_sim = math.exp(-(dx * dx) / (2.0 * 0.10 * 0.10))
+                t_sim = _hist_similarity(tr["torso_hist"], finfo["t_hist"])
+                f_sim = _hist_similarity(tr["face_hist"], finfo["f_hist"])
+                sim = 0.55 * sp_sim + 0.30 * t_sim + 0.15 * f_sim
+                pairs.append((sim, ti, fi))
+
+        pairs.sort(key=lambda item: item[0], reverse=True)
+        matched_tracks: set[int] = set()
+        matched_faces: set[int] = set()
+
+        for sim, ti, fi in pairs:
+            if ti in matched_tracks or fi in matched_faces or sim < 0.28:
+                continue
+            matched_tracks.add(ti)
+            matched_faces.add(fi)
+            tr = active_tracks[ti]
+            finfo = face_infos[fi]
+            f = finfo["face"]
+            mouth_e = 0.0
+            if tr["prev_mouth"] is not None and finfo["mouth_patch"] is not None:
+                mouth_e = float(np.mean(cv2.absdiff(finfo["mouth_patch"], tr["prev_mouth"]))) / 255.0
+            tr["mouth_energies"].append(mouth_e)
+            tr["gesture_energies"].append(finfo["gest"])
+            tr["face_hits"] += 1
+            tr["last_idx"] = idx
+            tr["last_cx"] = f["cx"]
+            tr["last_cy"] = f["cy"]
+            bx0 = max(0, int(round(f["x"] - 0.5 * f["w"])))
+            by0 = max(0, int(round(f["y"])))
+            bw = min(det_w - bx0, max(16, int(round(f["w"] * 2.0))))
+            bh = min(det_h - by0, max(24, int(round(f["h"] * 3.2))))
+            tr["last_box"] = (bx0, by0, bw, bh)
+            if finfo["t_hist"] is not None:
+                tr["torso_hist"] = (
+                    finfo["t_hist"]
+                    if tr["torso_hist"] is None
+                    else 0.25 * finfo["t_hist"] + 0.75 * tr["torso_hist"]
+                )
+                cv2.normalize(tr["torso_hist"], tr["torso_hist"], 0, 255, cv2.NORM_MINMAX)
+            if finfo["f_hist"] is not None:
+                tr["face_hist"] = (
+                    finfo["f_hist"]
+                    if tr["face_hist"] is None
+                    else 0.25 * finfo["f_hist"] + 0.75 * tr["face_hist"]
+                )
+                cv2.normalize(tr["face_hist"], tr["face_hist"], 0, 255, cv2.NORM_MINMAX)
+            if finfo["mouth_patch"] is not None:
+                tr["prev_mouth"] = finfo["mouth_patch"]
+            tr["points"][idx] = {
+                "t": round(t_sec, 3),
+                "centerX": float(max(0.04, min(0.96, f["cx"]))),
+                "centerY": float(max(0.05, min(0.90, f["cy"]))),
+                "faceH": round(f["h"] / float(max(1, det_h)), 4),
+                "detected": True,
+            }
+
+        # Create new tracks for unmatched faces
+        for fi, finfo in enumerate(face_infos):
+            if fi in matched_faces:
+                continue
+            f = finfo["face"]
+            bx0 = max(0, int(round(f["x"] - 0.5 * f["w"])))
+            by0 = max(0, int(round(f["y"])))
+            bw = min(det_w - bx0, max(16, int(round(f["w"] * 2.0))))
+            bh = min(det_h - by0, max(24, int(round(f["h"] * 3.2))))
+            tr = {
+                "id": next_id,
+                "last_idx": idx,
+                "last_cx": f["cx"],
+                "last_cy": f["cy"],
+                "last_box": (bx0, by0, bw, bh),
+                "torso_hist": finfo["t_hist"],
+                "face_hist": finfo["f_hist"],
+                "prev_mouth": finfo["mouth_patch"],
+                "mouth_energies": [],
+                "gesture_energies": [finfo["gest"]],
+                "face_hits": 1,
+                "points": {
+                    idx: {
+                        "t": round(t_sec, 3),
+                        "centerX": float(max(0.04, min(0.96, f["cx"]))),
+                        "centerY": float(max(0.05, min(0.90, f["cy"]))),
+                        "faceH": round(f["h"] / float(max(1, det_h)), 4),
+                        "detected": True,
+                    }
+                },
+            }
+            next_id += 1
+            tracks.append(tr)
+
+        # Bridge active unmatched tracks via torso-histogram blobs or optical flow
+        claimed_blob_idxs: set[int] = set()
+        for ti, tr in enumerate(active_tracks):
+            if ti in matched_tracks:
+                continue
+            best_bi = -1
+            best_bs = -1.0
+            for bi, bl in enumerate(blobs):
+                if bi in claimed_blob_idxs:
+                    continue
+                dx = abs(bl["cx"] - tr["last_cx"])
+                if dx > 0.14 or bl["aspect"] < 0.70:
+                    continue
+                b_hist = _extract_hsv_hist(
+                    frame, bl["bx"], bl["by"], bl["bx"] + bl["bw"], bl["by"] + bl["bh"]
+                )
+                h_sim = _hist_similarity(tr["torso_hist"], b_hist)
+                if tr["torso_hist"] is not None and h_sim < 0.48:
+                    continue
+                sc = math.exp(-(dx * dx) / (2.0 * 0.08 * 0.08)) * (0.4 + 1.2 * h_sim) * (
+                    0.5 + 1.5 * min(1.0, bl["mot_ratio"] * 6.0)
+                )
+                if sc > best_bs:
+                    best_bs = sc
+                    best_bi = bi
+
+            if best_bi != -1 and best_bs > 0.30:
+                claimed_blob_idxs.add(best_bi)
+                bl = blobs[best_bi]
+                tr["last_idx"] = idx
+                tr["last_cx"] = bl["cx"]
+                tr["last_cy"] = bl["cy"]
+                tr["last_box"] = (bl["bx"], bl["by"], bl["bw"], bl["bh"])
+                tr["gesture_energies"].append(bl["mot_ratio"])
+                tr["points"][idx] = {
+                    "t": round(t_sec, 3),
+                    "centerX": float(max(0.04, min(0.96, bl["cx"]))),
+                    "centerY": float(max(0.05, min(0.90, bl["cy"]))),
+                    "bodyH": round(bl["bh"] / float(max(1, det_h)), 4),
+                    "detected": True,
+                }
+            elif prev_gray is not None and tr["last_box"] is not None and idx - tr["last_idx"] <= 3:
+                bx, by, bw, bh = tr["last_box"]
+                x0, y0 = max(0, bx - 8), max(0, by - 8)
+                x1, y1 = min(det_w, bx + bw + 8), min(det_h, by + bh + 8)
+                if x1 - x0 >= 16 and y1 - y0 >= 16:
+                    pts0 = cv2.goodFeaturesToTrack(
+                        prev_gray[y0:y1, x0:x1], maxCorners=30, qualityLevel=0.05, minDistance=4
+                    )
+                    if pts0 is not None and len(pts0) >= 4:
+                        pts0 = pts0.astype(np.float32)
+                        pts0[:, 0, 0] += x0
+                        pts0[:, 0, 1] += y0
+                        pts1, st, _ = cv2.calcOpticalFlowPyrLK(prev_gray, gray, pts0, None)
+                        if pts1 is not None and st is not None:
+                            gm = st.ravel() == 1
+                            if int(np.sum(gm)) >= 4:
+                                dxs = pts1[gm, 0, 0] - pts0[gm, 0, 0]
+                                dys = pts1[gm, 0, 1] - pts0[gm, 0, 1]
+                                if float(np.std(dxs)) < det_w * 0.06:
+                                    mdx = float(np.median(dxs))
+                                    mdy = float(np.median(dys))
+                                    tr["last_idx"] = idx
+                                    tr["last_cx"] = float(max(0.04, min(0.96, tr["last_cx"] + mdx / det_w)))
+                                    tr["last_cy"] = float(max(0.05, min(0.90, tr["last_cy"] + mdy / det_h)))
+                                    nbx = int(max(0, min(det_w - bw, round(bx + mdx))))
+                                    nby = int(max(0, min(det_h - bh, round(by + mdy))))
+                                    tr["last_box"] = (nbx, nby, bw, bh)
+                                    tr["points"][idx] = {
+                                        "t": round(t_sec, 3),
+                                        "centerX": tr["last_cx"],
+                                        "centerY": tr["last_cy"],
+                                        "detected": True,
+                                    }
+
+        # Fallback: if no face tracks exist yet on frame, allow SpeakerTracker blob seed
+        if not tracks and blobs:
+            best_b = max(
+                blobs,
+                key=lambda b: (min(1.5, math.sqrt(b["area"] / float(det_w * det_h)) * 7.5))
+                * (1.0 if 0.10 <= b["cy"] <= 0.85 else 0.35)
+                * (0.4 + 2.0 * min(1.0, b["mot_ratio"] * 8.0))
+                * (1.0 - 0.15 * abs(b["cx"] - (seed_x if seed_x is not None else 0.5))),
+            )
+            bh_hist = _extract_hsv_hist(
+                frame, best_b["bx"], best_b["by"], best_b["bx"] + best_b["bw"], best_b["by"] + best_b["bh"]
+            )
+            tracks.append({
+                "id": next_id,
+                "last_idx": idx,
+                "last_cx": best_b["cx"],
+                "last_cy": best_b["cy"],
+                "last_box": (best_b["bx"], best_b["by"], best_b["bw"], best_b["bh"]),
+                "torso_hist": bh_hist,
+                "face_hist": None,
+                "prev_mouth": None,
+                "mouth_energies": [],
+                "gesture_energies": [best_b["mot_ratio"]],
+                "face_hits": 0,
+                "points": {
+                    idx: {
+                        "t": round(t_sec, 3),
+                        "centerX": float(max(0.04, min(0.96, best_b["cx"]))),
+                        "centerY": float(max(0.05, min(0.90, best_b["cy"]))),
+                        "bodyH": round(best_b["bh"] / float(max(1, det_h)), 4),
+                        "detected": True,
+                    }
+                },
+            })
+            next_id += 1
+
+        prev_prev_gray = prev_gray
+        prev_gray = gray
+
+    if not tracks:
+        tracker = SpeakerTracker(det_w, det_h, bg_gray=bg_gray, seed_x=seed_x)
+        return [tracker.update(f, i / sample_fps) for i, f in enumerate(frames)]
+
+    # Score tracks globally: active speaking (mouth + gesture) + presence + stage framing
+    best_track = None
+    best_score = -1.0
+    n_frames = max(1, len(frames))
+    for tr in tracks:
+        pts_vals = list(tr["points"].values())
+        if len(pts_vals) < 2 and len(tracks) > 1:
+            continue
+        presence = len(pts_vals) / float(n_frames)
+        face_pres = tr["face_hits"] / float(n_frames)
+        mean_mouth = float(np.mean(tr["mouth_energies"])) if tr["mouth_energies"] else 0.0
+        mean_gest = float(np.mean(tr["gesture_energies"])) if tr["gesture_energies"] else 0.0
+        med_cy = float(np.median([p["centerY"] for p in pts_vals]))
+        med_cx = float(np.median([p["centerX"] for p in pts_vals]))
+        stage_y = 1.0 if 0.08 <= med_cy <= 0.78 else 0.35
+        fhs = [p["faceH"] for p in pts_vals if p.get("faceH")]
+        med_fh = float(np.median(fhs)) if fhs else 0.08
+        size_w = 0.6 + min(1.0, med_fh * 6.0)
+        seed_bias = (
+            0.85 + 0.30 * math.exp(-((med_cx - seed_x) ** 2) / (2.0 * 0.25 * 0.25))
+            if seed_x is not None
+            else 1.0 - 0.10 * abs(med_cx - 0.5)
+        )
+        t_score = (
+            presence
+            * (0.45 + 0.55 * face_pres)
+            * (1.0 + 3.5 * mean_mouth + 1.6 * mean_gest)
+            * stage_y
+            * size_w
+            * seed_bias
+        )
+        if t_score > best_score:
+            best_score = t_score
+            best_track = tr
+
+    if best_track is None:
+        best_track = max(tracks, key=lambda t: len(t["points"]))
+
+    raw_out: list[dict] = []
+    last_cx = best_track["last_cx"]
+    last_cy = best_track["last_cy"]
+    for i in range(len(frames)):
+        if i in best_track["points"]:
+            pt = best_track["points"][i]
+            last_cx, last_cy = pt["centerX"], pt["centerY"]
+            raw_out.append(pt)
+        else:
+            raw_out.append({
+                "t": round(i / sample_fps, 3),
+                "centerX": last_cx,
+                "centerY": last_cy,
+                "detected": False,
+            })
+    return raw_out
+
+
+def _track_clip_targeted(
+    frames: list[np.ndarray],
+    sample_fps: float,
+    det_w: int,
+    det_h: int,
+    bg_gray: np.ndarray,
+    focus_x: float,
+    focus_y: float,
+    anchor_idx: int,
+) -> list[dict]:
+    yunet = _create_yunet(det_w, det_h)
+    frontal, profile = _load_haar_cascades() if yunet is None else (None, None)
+    morph_open = np.ones((3, 3), np.uint8)
+    morph_close = np.ones((21, 9), np.uint8)
+    grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
+    anchor_idx = max(0, min(len(frames) - 1, anchor_idx))
+
+    # Extract target appearance signature at anchor_idx near (focus_x, focus_y)
+    anchor_frame = frames[anchor_idx]
+    anchor_gray = grays[anchor_idx]
+    anchor_faces = _detect_faces_detailed(anchor_frame, anchor_gray, det_w, det_h, yunet, frontal, profile)
+    target_face_hist: np.ndarray | None = None
+    target_torso_hist: np.ndarray | None = None
+    anchor_cx, anchor_cy = float(focus_x), float(focus_y)
+    anchor_box = (
+        max(0, int(round(anchor_cx * det_w - det_w * 0.06))),
+        max(0, int(round(anchor_cy * det_h - det_h * 0.08))),
+        max(24, int(round(det_w * 0.12))),
+        max(36, int(round(det_h * 0.34))),
+    )
+    anchor_fh: float | None = None
+
+    best_af = None
+    best_dist = 0.18
+    for f in anchor_faces:
+        d = math.hypot(f["cx"] - focus_x, f["cy"] - focus_y)
+        if d < best_dist:
+            best_dist = d
+            best_af = f
+
+    if best_af is not None:
+        fx, fy, fw, fh = best_af["x"], best_af["y"], best_af["w"], best_af["h"]
+        anchor_cx, anchor_cy = best_af["cx"], best_af["cy"]
+        anchor_fh = fh / float(max(1, det_h))
+        target_face_hist = _extract_hsv_hist(anchor_frame, int(fx), int(fy), int(fx + fw), int(fy + fh))
+        target_torso_hist = _extract_hsv_hist(
+            anchor_frame,
+            int(fx - 0.3 * fw),
+            int(fy + 1.1 * fh),
+            int(fx + 1.3 * fw),
+            int(fy + 3.2 * fh),
+        )
+        bx0 = max(0, int(round(fx - 0.5 * fw)))
+        by0 = max(0, int(round(fy)))
+        anchor_box = (bx0, by0, min(det_w - bx0, max(16, int(round(fw * 2.0)))), min(det_h - by0, max(24, int(round(fh * 3.2)))))
+    else:
+        blobs_a, _ = _extract_foreground_blobs(
+            anchor_gray, None, None, bg_gray, det_w, det_h, morph_open, morph_close
+        )
+        best_ab = None
+        best_ab_dist = 0.18
+        for bl in blobs_a:
+            d = math.hypot(bl["cx"] - focus_x, bl["cy"] - focus_y)
+            if d < best_ab_dist:
+                best_ab_dist = d
+                best_ab = bl
+        if best_ab is not None:
+            anchor_cx, anchor_cy = best_ab["cx"], best_ab["cy"]
+            anchor_box = (best_ab["bx"], best_ab["by"], best_ab["bw"], best_ab["bh"])
+        bx, by, bw, bh = anchor_box
+        target_torso_hist = _extract_hsv_hist(
+            anchor_frame, bx, int(by + 0.20 * bh), bx + bw, min(det_h, by + bh)
+        )
+
+    results: dict[int, dict] = {
+        anchor_idx: {
+            "t": round(anchor_idx / sample_fps, 3),
+            "centerX": float(max(0.04, min(0.96, anchor_cx))),
+            "centerY": float(max(0.05, min(0.90, anchor_cy))),
+            **({"faceH": round(anchor_fh, 4)} if anchor_fh else {}),
+            "detected": True,
+        }
+    }
+
+    def _walk_direction(indices: list[int]) -> None:
+        cur_x, cur_y = anchor_cx, anchor_cy
+        cur_box = anchor_box
+        last_confirm_i = anchor_idx
+        prev_g = anchor_gray
+        prev_prev_g: np.ndarray | None = None
+
+        for idx in indices:
+            frame = frames[idx]
+            gray = grays[idx]
+            t_sec = idx / sample_fps
+            dt_missed = max(0.2, abs(idx - last_confirm_i) / sample_fps)
+            gate_x = min(0.22, 0.08 + 0.05 * dt_missed)
+
+            faces = _detect_faces_detailed(frame, gray, det_w, det_h, yunet, frontal, profile)
+            chosen_pt = None
+            best_f_score = -1.0
+            best_f_box = cur_box
+
+            for f in faces:
+                dx = abs(f["cx"] - cur_x)
+                if dx > gate_x:
+                    continue
+                fx, fy, fw, fh = f["x"], f["y"], f["w"], f["h"]
+                f_hist = _extract_hsv_hist(frame, int(fx), int(fy), int(fx + fw), int(fy + fh))
+                t_hist = _extract_hsv_hist(
+                    frame,
+                    int(fx - 0.3 * fw),
+                    int(fy + 1.1 * fh),
+                    int(fx + 1.3 * fw),
+                    int(fy + 3.2 * fh),
+                )
+                app_sim = 0.65 * _hist_similarity(target_torso_hist, t_hist) + 0.35 * _hist_similarity(
+                    target_face_hist, f_hist
+                )
+                sp_w = math.exp(-(dx * dx) / (2.0 * 0.075 * 0.075))
+                sc = sp_w * (0.25 + 1.75 * app_sim)
+                if sc > best_f_score:
+                    best_f_score = sc
+                    chosen_pt = {
+                        "t": round(t_sec, 3),
+                        "centerX": float(max(0.04, min(0.96, f["cx"]))),
+                        "centerY": float(max(0.05, min(0.90, f["cy"]))),
+                        "faceH": round(fh / float(max(1, det_h)), 4),
+                        "detected": True,
+                    }
+                    bx0 = max(0, int(round(fx - 0.5 * fw)))
+                    by0 = max(0, int(round(fy)))
+                    best_f_box = (
+                        bx0,
+                        by0,
+                        min(det_w - bx0, max(16, int(round(fw * 2.0)))),
+                        min(det_h - by0, max(24, int(round(fh * 3.2)))),
+                    )
+
+            if chosen_pt is not None:
+                cur_x, cur_y = chosen_pt["centerX"], chosen_pt["centerY"]
+                cur_box = best_f_box
+                last_confirm_i = idx
+                results[idx] = chosen_pt
+                prev_prev_g, prev_g = prev_g, gray
+                continue
+
+            blobs, _ = _extract_foreground_blobs(
+                gray, prev_g, prev_prev_g, bg_gray, det_w, det_h, morph_open, morph_close
+            )
+            best_b = None
+            best_b_score = -1.0
+            for bl in blobs:
+                dx = abs(bl["cx"] - cur_x)
+                if dx > min(0.16, gate_x) or bl["aspect"] < 0.70:
+                    continue
+                b_hist = _extract_hsv_hist(
+                    frame, bl["bx"], int(bl["by"] + 0.15 * bl["bh"]), bl["bx"] + bl["bw"], bl["by"] + bl["bh"]
+                )
+                h_sim = _hist_similarity(target_torso_hist, b_hist)
+                if target_torso_hist is not None and h_sim < 0.42:
+                    continue
+                sc = math.exp(-(dx * dx) / (2.0 * 0.07 * 0.07)) * (0.25 + 1.75 * h_sim)
+                if sc > best_b_score:
+                    best_b_score = sc
+                    best_b = bl
+
+            if best_b is not None:
+                cur_x = float(max(0.04, min(0.96, best_b["cx"])))
+                cur_y = float(max(0.05, min(0.90, best_b["cy"])))
+                cur_box = (best_b["bx"], best_b["by"], best_b["bw"], best_b["bh"])
+                last_confirm_i = idx
+                results[idx] = {
+                    "t": round(t_sec, 3),
+                    "centerX": cur_x,
+                    "centerY": cur_y,
+                    "bodyH": round(best_b["bh"] / float(max(1, det_h)), 4),
+                    "detected": True,
+                }
+                prev_prev_g, prev_g = prev_g, gray
+                continue
+
+            # Optical flow fallback
+            bx, by, bw, bh = cur_box
+            x0, y0 = max(0, bx - 8), max(0, by - 8)
+            x1, y1 = min(det_w, bx + bw + 8), min(det_h, by + bh + 8)
+            bridged = False
+            if x1 - x0 >= 16 and y1 - y0 >= 16 and abs(idx - last_confirm_i) <= 4:
+                pts0 = cv2.goodFeaturesToTrack(
+                    prev_g[y0:y1, x0:x1], maxCorners=30, qualityLevel=0.05, minDistance=4
+                )
+                if pts0 is not None and len(pts0) >= 4:
+                    pts0 = pts0.astype(np.float32)
+                    pts0[:, 0, 0] += x0
+                    pts0[:, 0, 1] += y0
+                    pts1, st, _ = cv2.calcOpticalFlowPyrLK(prev_g, gray, pts0, None)
+                    if pts1 is not None and st is not None:
+                        gm = st.ravel() == 1
+                        if int(np.sum(gm)) >= 4:
+                            dxs = pts1[gm, 0, 0] - pts0[gm, 0, 0]
+                            dys = pts1[gm, 0, 1] - pts0[gm, 0, 1]
+                            if float(np.std(dxs)) < det_w * 0.06:
+                                mdx = float(np.median(dxs))
+                                mdy = float(np.median(dys))
+                                cur_x = float(max(0.04, min(0.96, cur_x + mdx / det_w)))
+                                cur_y = float(max(0.05, min(0.90, cur_y + mdy / det_h)))
+                                cur_box = (
+                                    int(max(0, min(det_w - bw, round(bx + mdx)))),
+                                    int(max(0, min(det_h - bh, round(by + mdy)))),
+                                    bw,
+                                    bh,
+                                )
+                                last_confirm_i = idx
+                                results[idx] = {
+                                    "t": round(t_sec, 3),
+                                    "centerX": cur_x,
+                                    "centerY": cur_y,
+                                    "detected": True,
+                                }
+                                bridged = True
+            if not bridged:
+                results[idx] = {
+                    "t": round(t_sec, 3),
+                    "centerX": cur_x,
+                    "centerY": cur_y,
+                    "detected": False,
+                }
+            prev_prev_g, prev_g = prev_g, gray
+
+    if anchor_idx + 1 < len(frames):
+        _walk_direction(list(range(anchor_idx + 1, len(frames))))
+    if anchor_idx - 1 >= 0:
+        _walk_direction(list(range(anchor_idx - 1, -1, -1)))
+
+    return [
+        results.get(i, {"t": round(i / sample_fps, 3), "centerX": anchor_cx, "centerY": anchor_cy, "detected": False})
+        for i in range(len(frames))
+    ]
 
 
 def track_speaker_clip(
@@ -1033,8 +1811,34 @@ def track_speaker_clip(
     out_w: int,
     out_h: int,
     seed_track_points: list[dict] | None = None,
+    tracking_mode: str = "auto",
+    zoom_level: str = "auto",
+    focus_point: dict | None = None,
 ) -> list[dict]:
     duration_sec = max(0.5, end_sec - start_sec)
+    if tracking_mode == "fixed" and focus_point:
+        fx = max(0.04, min(0.96, float(focus_point.get("x", 0.5))))
+        fy = max(0.08, min(0.85, float(focus_point.get("y", 0.40))))
+        step = 0.25
+        n_pts = max(3, int(math.ceil(duration_sec / step)) + 1)
+        raw_fixed = [
+            {
+                "t": round(min(duration_sec, i * step), 3),
+                "centerX": fx,
+                "centerY": fy,
+                "detected": True,
+            }
+            for i in range(n_pts)
+        ]
+        smoothed = smooth_speaker_trajectory(raw_fixed, src_w, src_h, out_w, out_h, zoom_level=zoom_level)
+        crop_w, _, _, _ = compute_crop_box(max(1, src_w), max(1, src_h), max(1, out_w), max(1, out_h), 0.5)
+        crop_w_norm = crop_w / float(max(1, src_w))
+        for p in smoothed:
+            eff_w = crop_w_norm / max(1.0, float(p.get("zoom", 1.0)))
+            p["centerX"] = round(max(eff_w / 2.0, min(1.0 - eff_w / 2.0, fx)), 4)
+            p["centerY"] = round(fy, 4)
+        return smoothed
+
     sample_fps = 5.0 if duration_sec <= 120.0 else max(2.5, 600.0 / duration_sec)
     det_w = 640
     det_h = max(2, int(round(src_h * (det_w / float(max(1, src_w))))) // 2 * 2)
@@ -1079,24 +1883,156 @@ def track_speaker_clip(
     bg_stack = [cv2.cvtColor(frames[int(i)], cv2.COLOR_BGR2GRAY) for i in bg_idxs]
     bg_gray = np.median(np.stack(bg_stack, axis=0), axis=0).astype(np.uint8)
 
-    seed_x = None
-    seed_y = None
-    if seed_track_points:
-        det_seeds = [p for p in seed_track_points if p.get("detected")]
-        if det_seeds:
-            seed_x = float(np.median([float(p["centerX"]) for p in det_seeds]))
-            seed_y = float(np.median([float(p.get("centerY", 0.40)) for p in det_seeds]))
+    if tracking_mode == "target" and focus_point:
+        fx = max(0.02, min(0.98, float(focus_point.get("x", 0.5))))
+        fy = max(0.02, min(0.98, float(focus_point.get("y", 0.40))))
+        t_focus_sec = float(focus_point.get("tSec", start_sec + duration_sec * 0.5))
+        anchor_idx = max(0, min(len(frames) - 1, int(round((t_focus_sec - start_sec) * sample_fps))))
+        raw_points = _track_clip_targeted(frames, sample_fps, det_w, det_h, bg_gray, fx, fy, anchor_idx)
+    else:
+        seed_x = None
+        if seed_track_points:
+            det_seeds = [p for p in seed_track_points if p.get("detected")]
+            if det_seeds:
+                seed_x = float(np.median([float(p["centerX"]) for p in det_seeds]))
+        raw_points = _track_clip_multiperson(frames, sample_fps, det_w, det_h, bg_gray, seed_x=seed_x)
 
-    tracker = SpeakerTracker(det_w, det_h, bg_gray=bg_gray, seed_x=seed_x, seed_y=seed_y)
-    raw_points: list[dict] = []
-    for idx, frame in enumerate(frames):
-        t_rel = idx / sample_fps
-        raw_points.append(tracker.update(frame, t_rel))
+    return smooth_speaker_trajectory(raw_points, src_w, src_h, out_w, out_h, zoom_level=zoom_level)
 
-    return smooth_speaker_trajectory(raw_points, src_w, src_h, out_w, out_h)
+
+def _require_input_file(media_path: str | None) -> str:
+    if not media_path or not Path(media_path).exists():
+        raise FileNotFoundError(f"Source media file not found on disk: {media_path}")
+    return str(media_path)
+
+
+def detect_frame_faces(video_path: str, at_ms: int) -> dict:
+    video_path = _require_input_file(video_path)
+    has_video, src_w, src_h = probe_has_video(video_path)
+    if not has_video or src_w <= 0 or src_h <= 0:
+        return {"width": src_w or 1280, "height": src_h or 720, "faces": []}
+
+    det_w = 640
+    det_h = max(2, int(round(src_h * (det_w / float(max(1, src_w))))) // 2 * 2)
+    frame_bytes = det_w * det_h * 3
+    at_sec = max(0.0, float(at_ms) / 1000.0)
+
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-ss",
+        f"{at_sec:.3f}",
+        "-i",
+        str(Path(video_path).resolve()),
+        "-frames:v",
+        "1",
+        "-vf",
+        f"scale={det_w}:{det_h}",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    buf = b""
+    try:
+        if proc.stdout is not None:
+            buf = proc.stdout.read(frame_bytes)
+            proc.stdout.close()
+    finally:
+        proc.wait(timeout=10)
+
+    if len(buf) < frame_bytes:
+        return {"width": src_w, "height": src_h, "faces": []}
+
+    frame = np.frombuffer(buf, dtype=np.uint8).reshape((det_h, det_w, 3)).copy()
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    yunet = _create_yunet(det_w, det_h)
+    frontal, profile = _load_haar_cascades() if yunet is None else (None, None)
+    detected = _detect_faces_detailed(frame, gray, det_w, det_h, yunet, frontal, profile)
+
+    faces_norm = [
+        {
+            "x": round(max(0.0, f["x"] / float(det_w)), 4),
+            "y": round(max(0.0, f["y"] / float(det_h)), 4),
+            "w": round(min(1.0, f["w"] / float(det_w)), 4),
+            "h": round(min(1.0, f["h"] / float(det_h)), 4),
+            "cx": round(max(0.0, min(1.0, f["cx"])), 4),
+            "cy": round(max(0.0, min(1.0, f["cy"])), 4),
+            "score": round(float(f["score"]), 3),
+        }
+        for f in detected
+    ]
+    return {"width": src_w, "height": src_h, "faces": faces_norm}
+
+
+def run_track_clip_mode(args: argparse.Namespace) -> None:
+    _require_input_file(args.input)
+    style = (
+        json.loads(Path(args.style_json).read_text(encoding="utf-8"))
+        if args.style_json and Path(args.style_json).exists()
+        else {}
+    )
+    aspect = style.get("aspectRatio", "9:16")
+    out_w, out_h = ASPECT_RES.get(aspect, (1080, 1920))
+    start_ms = max(0, int(args.start_ms))
+    end_ms = max(start_ms + 1000, int(args.end_ms))
+    start_sec = start_ms / 1000.0
+    end_sec = end_ms / 1000.0
+
+    has_video, src_w, src_h = probe_has_video(args.input)
+    tracking_mode = str(args.tracking_mode or style.get("trackingMode") or "auto")
+    zoom_level = str(args.zoom_level or style.get("zoomLevel") or "auto")
+    focus_point = None
+    if args.focus_json:
+        focus_point = json.loads(args.focus_json)
+    elif isinstance(style.get("focusPoint"), dict):
+        focus_point = style.get("focusPoint")
+
+    seed_pts: list[dict] = []
+    if args.face_track_json and Path(args.face_track_json).exists():
+        td = json.loads(Path(args.face_track_json).read_text(encoding="utf-8"))
+        seed_pts = [
+            p for p in td.get("points", [])
+            if start_sec - 2.0 <= float(p.get("t", 0.0)) <= end_sec + 2.0
+        ]
+
+    if has_video and src_w > 0 and src_h > 0:
+        points = track_speaker_clip(
+            args.input,
+            start_sec,
+            end_sec,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            seed_track_points=seed_pts,
+            tracking_mode=tracking_mode,
+            zoom_level=zoom_level,
+            focus_point=focus_point,
+        )
+    else:
+        points = [{"t": 0.0, "centerX": 0.5, "centerY": 0.40, "zoom": 1.0, "detected": False}]
+
+    out = {
+        "startMs": start_ms,
+        "endMs": end_ms,
+        "width": src_w or 1280,
+        "height": src_h or 720,
+        "trackingMode": tracking_mode,
+        "zoomLevel": zoom_level,
+        "focusPoint": focus_point,
+        "trackerVersion": 4,
+        "points": points,
+    }
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.output).write_text(json.dumps(out, indent=2), encoding="utf-8")
 
 
 def track_faces(video_path: str, output_path: str) -> None:
+    video_path = _require_input_file(video_path)
     has_video, width, height = probe_has_video(video_path)
     if not has_video:
         width, height = 1280, 720
@@ -1190,7 +2126,7 @@ def track_faces(video_path: str, output_path: str) -> None:
         "height": height,
         "fps": round(fps, 3),
         "duration": round(duration, 3),
-        "trackerVersion": 3,
+        "trackerVersion": 4,
         "points": smoothed,
     }
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1539,18 +2475,45 @@ def build_pillow_overlay_track(
     return concat_file
 
 
+def _summarize_ffmpeg_stderr(stderr_text: str) -> str:
+    lines = [ln.strip() for ln in (stderr_text or "").splitlines() if ln.strip()]
+    useful = [
+        ln for ln in lines
+        if not ln.startswith("ffmpeg version")
+        and not ln.startswith("built with")
+        and not ln.startswith("configuration:")
+        and not ln.startswith("lib")
+    ]
+    tail = useful[-6:] if useful else lines[-6:]
+    return " | ".join(tail)[-650:]
+
+
 def render_clip(args: argparse.Namespace) -> None:
-    words = json.loads(Path(args.words_json).read_text(encoding="utf-8"))
-    style = json.loads(Path(args.style_json).read_text(encoding="utf-8"))
+    _require_input_file(args.input)
+    words = (
+        json.loads(Path(args.words_json).read_text(encoding="utf-8"))
+        if args.words_json and Path(args.words_json).exists()
+        else []
+    )
+    style = (
+        json.loads(Path(args.style_json).read_text(encoding="utf-8"))
+        if args.style_json and Path(args.style_json).exists()
+        else {}
+    )
     aspect = style.get("aspectRatio", "9:16")
     out_w, out_h = ASPECT_RES.get(aspect, (1080, 1920))
 
-    start_sec = max(0.0, float(args.start_ms) / 1000.0)
-    end_sec = max(start_sec + 1.0, float(args.end_ms) / 1000.0)
+    start_ms = max(0, int(args.start_ms))
+    end_ms = max(start_ms + 1000, int(args.end_ms))
+    start_sec = start_ms / 1000.0
+    end_sec = end_ms / 1000.0
     duration_sec = end_sec - start_sec
 
     has_video, src_w, src_h = probe_has_video(args.input)
     facial_tracking = bool(style.get("facialTracking", True))
+    tracking_mode = str(style.get("trackingMode") or "auto")
+    zoom_level = str(style.get("zoomLevel") or "auto")
+    focus_point = style.get("focusPoint") if isinstance(style.get("focusPoint"), dict) else None
 
     seed_pts: list[dict] = []
     if facial_tracking and args.face_track_json and Path(args.face_track_json).exists():
@@ -1560,12 +2523,36 @@ def render_clip(args: argparse.Namespace) -> None:
             if start_sec - 2.0 <= float(p.get("t", 0.0)) <= end_sec + 2.0
         ]
 
+    clip_points: list[dict] = []
     crop_filter = ""
+    fallback_crop_filter = ""
     if has_video and src_w > 0 and src_h > 0:
         if facial_tracking:
-            clip_points = track_speaker_clip(
-                args.input, start_sec, end_sec, src_w, src_h, out_w, out_h, seed_track_points=seed_pts
-            )
+            if args.clip_track_json and Path(args.clip_track_json).exists():
+                try:
+                    ct = json.loads(Path(args.clip_track_json).read_text(encoding="utf-8"))
+                    if (
+                        abs(int(ct.get("startMs", -1)) - start_ms) <= 100
+                        and abs(int(ct.get("endMs", -1)) - end_ms) <= 100
+                        and ct.get("points")
+                    ):
+                        clip_points = ct["points"]
+                except Exception:
+                    clip_points = []
+            if not clip_points:
+                clip_points = track_speaker_clip(
+                    args.input,
+                    start_sec,
+                    end_sec,
+                    src_w,
+                    src_h,
+                    out_w,
+                    out_h,
+                    seed_track_points=seed_pts,
+                    tracking_mode=tracking_mode,
+                    zoom_level=zoom_level,
+                    focus_point=focus_point,
+                )
             if not clip_points and seed_pts:
                 shifted = [
                     {
@@ -1576,11 +2563,15 @@ def render_clip(args: argparse.Namespace) -> None:
                     }
                     for p in seed_pts
                 ]
-                clip_points = smooth_speaker_trajectory(shifted, src_w, src_h, out_w, out_h)
+                clip_points = smooth_speaker_trajectory(
+                    shifted, src_w, src_h, out_w, out_h, zoom_level=zoom_level
+                )
             crop_filter = build_dynamic_pan_zoom_filter(clip_points, src_w, src_h, out_w, out_h)
+            fallback_crop_filter = f"setpts=PTS-STARTPTS,crop={build_dynamic_crop_x_expr(clip_points, src_w, src_h, out_w, out_h)}"
         else:
             crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, 0.5)
             crop_filter = f"setpts=PTS-STARTPTS,crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"
+            fallback_crop_filter = crop_filter
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1596,49 +2587,56 @@ def render_clip(args: argparse.Namespace) -> None:
         tmp = Path(tmpdir)
         fonts_local = tmp / "fonts"
         if args.fonts_dir and Path(args.fonts_dir).exists():
-            shutil.copytree(args.fonts_dir, fonts_local)
+            shutil.copytree(args.fonts_dir, fonts_local, copy_function=shutil.copy)
         else:
             fonts_local.mkdir(exist_ok=True)
 
         wm_info = make_watermark_png(tmp, out_w, out_h, style)
-        render_target = (tmp / "main_body.mp4") if use_outro else out_path.resolve()
-        fc_script = tmp / "filter_complex.txt"
+        render_target = tmp / "main_body.mp4"
+        final_tmp = tmp / "final_clip.mp4"
         input_resolved = str(Path(args.input).resolve())
 
-        if not show_captions:
-            if has_video and crop_filter:
-                base_chain = f"[0:v:0]{crop_filter},scale={out_w}:{out_h}:flags=lanczos,setsar=1"
-                if wm_info:
-                    wm_path, wm_x, wm_y = wm_info
-                    fc = f"{base_chain}[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", f"{start_sec:.3f}",
-                        "-t", f"{duration_sec:.3f}",
-                        "-i", input_resolved,
-                        "-i", str(wm_path),
-                        "-filter_complex_script", str(fc_script),
-                        "-map", "[v]", "-map", "0:a:0?",
-                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
-                        str(render_target),
-                    ]
-                else:
-                    fc = f"{base_chain}[v]"
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", f"{start_sec:.3f}",
-                        "-t", f"{duration_sec:.3f}",
-                        "-i", input_resolved,
-                        "-filter_complex_script", str(fc_script),
-                        "-map", "[v]", "-map", "0:a:0?",
-                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
-                        str(render_target),
-                    ]
+        ass_file = tmp / "captions.ass"
+        concat_file: Path | None = None
+        if show_captions:
+            if use_ass:
+                build_ass_file(ass_file, words, style, start_sec, end_sec, out_w, out_h)
             else:
+                concat_file = build_pillow_overlay_track(
+                    tmp, words, style, start_sec, end_sec, out_w, out_h, fonts_local
+                )
+
+        def _build_render_cmd(active_crop: str) -> list[str]:
+            if not show_captions:
+                if has_video and active_crop:
+                    base_chain = f"[0:v:0]{active_crop},scale={out_w}:{out_h}:flags=lanczos,setsar=1"
+                    if wm_info:
+                        wm_path, wm_x, wm_y = wm_info
+                        fc = f"{base_chain}[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
+                        return [
+                            "ffmpeg", "-y",
+                            "-ss", f"{start_sec:.3f}",
+                            "-t", f"{duration_sec:.3f}",
+                            "-i", input_resolved,
+                            "-i", str(wm_path),
+                            "-filter_complex", fc,
+                            "-map", "[v]", "-map", "0:a:0?",
+                            "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
+                            str(render_target),
+                        ]
+                    fc = f"{base_chain}[v]"
+                    return [
+                        "ffmpeg", "-y",
+                        "-ss", f"{start_sec:.3f}",
+                        "-t", f"{duration_sec:.3f}",
+                        "-i", input_resolved,
+                        "-filter_complex", fc,
+                        "-map", "[v]", "-map", "0:a:0?",
+                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
+                        str(render_target),
+                    ]
                 wave_h = max(180, int(out_h * 0.16))
                 wave_y = int(out_h * 0.42)
                 if wm_info:
@@ -1649,77 +2647,68 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[bg][waves]overlay=0:{wave_y}:shortest=1[b];"
                         f"[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
+                    return [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
                         "-i", input_resolved,
                         "-i", str(wm_path),
-                        "-filter_complex_script", str(fc_script),
+                        "-filter_complex", fc,
                         "-map", "[v]", "-map", "0:a",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
                         str(render_target),
                     ]
-                else:
-                    fc = (
-                        f"color=c=#1D3519:s={out_w}x{out_h}:r=30:d={duration_sec:.3f}[bg];"
-                        f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
-                        f"[bg][waves]overlay=0:{wave_y}:shortest=1[v]"
-                    )
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", f"{start_sec:.3f}",
-                        "-t", f"{duration_sec:.3f}",
-                        "-i", input_resolved,
-                        "-filter_complex_script", str(fc_script),
-                        "-map", "[v]", "-map", "0:a",
-                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
-                        str(render_target),
-                    ]
-        elif use_ass:
-            ass_file = tmp / "captions.ass"
-            build_ass_file(ass_file, words, style, start_sec, end_sec, out_w, out_h)
-
-            if has_video and crop_filter:
-                base_ass = (
-                    f"[0:v:0]{crop_filter},scale={out_w}:{out_h}:flags=lanczos,setsar=1,"
-                    f"ass=captions.ass:fontsdir=fonts"
+                fc = (
+                    f"color=c=#1D3519:s={out_w}x{out_h}:r=30:d={duration_sec:.3f}[bg];"
+                    f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
+                    f"[bg][waves]overlay=0:{wave_y}:shortest=1[v]"
                 )
-                if wm_info:
-                    wm_path, wm_x, wm_y = wm_info
-                    fc = f"{base_ass}[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", f"{start_sec:.3f}",
-                        "-t", f"{duration_sec:.3f}",
-                        "-i", input_resolved,
-                        "-i", str(wm_path),
-                        "-filter_complex_script", str(fc_script),
-                        "-map", "[v]", "-map", "0:a:0?",
-                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
-                        str(render_target),
-                    ]
-                else:
+                return [
+                    "ffmpeg", "-y",
+                    "-ss", f"{start_sec:.3f}",
+                    "-t", f"{duration_sec:.3f}",
+                    "-i", input_resolved,
+                    "-filter_complex", fc,
+                    "-map", "[v]", "-map", "0:a",
+                    "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
+                    str(render_target),
+                ]
+
+            if use_ass:
+                if has_video and active_crop:
+                    base_ass = (
+                        f"[0:v:0]{active_crop},scale={out_w}:{out_h}:flags=lanczos,setsar=1,"
+                        f"ass=captions.ass:fontsdir=fonts"
+                    )
+                    if wm_info:
+                        wm_path, wm_x, wm_y = wm_info
+                        fc = f"{base_ass}[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
+                        return [
+                            "ffmpeg", "-y",
+                            "-ss", f"{start_sec:.3f}",
+                            "-t", f"{duration_sec:.3f}",
+                            "-i", input_resolved,
+                            "-i", str(wm_path),
+                            "-filter_complex", fc,
+                            "-map", "[v]", "-map", "0:a:0?",
+                            "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
+                            str(render_target),
+                        ]
                     fc = f"{base_ass}[v]"
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
+                    return [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
                         "-i", input_resolved,
-                        "-filter_complex_script", str(fc_script),
+                        "-filter_complex", fc,
                         "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
                     ]
-            else:
                 wave_h = max(180, int(out_h * 0.16))
                 wave_y = int(out_h * 0.20)
                 if wm_info:
@@ -1730,43 +2719,38 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[bg][waves]overlay=0:{wave_y}:shortest=1,ass=captions.ass:fontsdir=fonts[b];"
                         f"[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
+                    return [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
                         "-i", input_resolved,
                         "-i", str(wm_path),
-                        "-filter_complex_script", str(fc_script),
+                        "-filter_complex", fc,
                         "-map", "[v]", "-map", "0:a",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
                         str(render_target),
                     ]
-                else:
-                    fc = (
-                        f"color=c=#1D3519:s={out_w}x{out_h}:r=30:d={duration_sec:.3f}[bg];"
-                        f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
-                        f"[bg][waves]overlay=0:{wave_y}:shortest=1,ass=captions.ass:fontsdir=fonts[v]"
-                    )
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", f"{start_sec:.3f}",
-                        "-t", f"{duration_sec:.3f}",
-                        "-i", input_resolved,
-                        "-filter_complex_script", str(fc_script),
-                        "-map", "[v]", "-map", "0:a",
-                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
-                        str(render_target),
-                    ]
-        else:
-            concat_file = build_pillow_overlay_track(
-                tmp, words, style, start_sec, end_sec, out_w, out_h, fonts_local
-            )
-            if has_video and crop_filter:
-                base_chain = f"[0:v:0]{crop_filter},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
+                fc = (
+                    f"color=c=#1D3519:s={out_w}x{out_h}:r=30:d={duration_sec:.3f}[bg];"
+                    f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
+                    f"[bg][waves]overlay=0:{wave_y}:shortest=1,ass=captions.ass:fontsdir=fonts[v]"
+                )
+                return [
+                    "ffmpeg", "-y",
+                    "-ss", f"{start_sec:.3f}",
+                    "-t", f"{duration_sec:.3f}",
+                    "-i", input_resolved,
+                    "-filter_complex", fc,
+                    "-map", "[v]", "-map", "0:a",
+                    "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
+                    str(render_target),
+                ]
+
+            assert concat_file is not None
+            if has_video and active_crop:
+                base_chain = f"[0:v:0]{active_crop},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
                 if wm_info:
                     wm_path, wm_x, wm_y = wm_info
                     fc = (
@@ -1774,85 +2758,91 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[base][1:v]overlay=0:0:shortest=1[c];"
                         f"[c][2:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
+                    return [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
                         "-i", input_resolved,
                         "-f", "concat", "-safe", "0", "-i", str(concat_file),
                         "-i", str(wm_path),
-                        "-filter_complex_script", str(fc_script),
+                        "-filter_complex", fc,
                         "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
                         str(render_target),
                     ]
-                else:
-                    fc = f"{base_chain}[base][1:v]overlay=0:0:shortest=1[v]"
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", f"{start_sec:.3f}",
-                        "-t", f"{duration_sec:.3f}",
-                        "-i", input_resolved,
-                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                        "-filter_complex_script", str(fc_script),
-                        "-map", "[v]", "-map", "0:a:0?",
-                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
-                        str(render_target),
-                    ]
-            else:
-                wave_h = max(180, int(out_h * 0.16))
-                wave_y = int(out_h * 0.20)
-                if wm_info:
-                    wm_path, wm_x, wm_y = wm_info
-                    fc = (
-                        f"color=c=#1D3519:s={out_w}x{out_h}:r=30:d={duration_sec:.3f}[bg];"
-                        f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
-                        f"[bg][waves]overlay=0:{wave_y}:shortest=1[base];"
-                        f"[base][1:v]overlay=0:0:shortest=1[c];"
-                        f"[c][2:v]overlay={wm_x}:{wm_y}:format=auto[v]"
-                    )
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", f"{start_sec:.3f}",
-                        "-t", f"{duration_sec:.3f}",
-                        "-i", input_resolved,
-                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                        "-i", str(wm_path),
-                        "-filter_complex_script", str(fc_script),
-                        "-map", "[v]", "-map", "0:a",
-                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
-                        str(render_target),
-                    ]
-                else:
-                    fc = (
-                        f"color=c=#1D3519:s={out_w}x{out_h}:r=30:d={duration_sec:.3f}[bg];"
-                        f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
-                        f"[bg][waves]overlay=0:{wave_y}:shortest=1[base];"
-                        f"[base][1:v]overlay=0:0:shortest=1[v]"
-                    )
-                    fc_script.write_text(fc, encoding="utf-8")
-                    cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", f"{start_sec:.3f}",
-                        "-t", f"{duration_sec:.3f}",
-                        "-i", input_resolved,
-                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                        "-filter_complex_script", str(fc_script),
-                        "-map", "[v]", "-map", "0:a",
-                        "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
-                        str(render_target),
-                    ]
+                fc = f"{base_chain}[base][1:v]overlay=0:0:shortest=1[v]"
+                return [
+                    "ffmpeg", "-y",
+                    "-ss", f"{start_sec:.3f}",
+                    "-t", f"{duration_sec:.3f}",
+                    "-i", input_resolved,
+                    "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                    "-filter_complex", fc,
+                    "-map", "[v]", "-map", "0:a:0?",
+                    "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
+                    str(render_target),
+                ]
 
+            wave_h = max(180, int(out_h * 0.16))
+            wave_y = int(out_h * 0.20)
+            if wm_info:
+                wm_path, wm_x, wm_y = wm_info
+                fc = (
+                    f"color=c=#1D3519:s={out_w}x{out_h}:r=30:d={duration_sec:.3f}[bg];"
+                    f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
+                    f"[bg][waves]overlay=0:{wave_y}:shortest=1[base];"
+                    f"[base][1:v]overlay=0:0:shortest=1[c];"
+                    f"[c][2:v]overlay={wm_x}:{wm_y}:format=auto[v]"
+                )
+                return [
+                    "ffmpeg", "-y",
+                    "-ss", f"{start_sec:.3f}",
+                    "-t", f"{duration_sec:.3f}",
+                    "-i", input_resolved,
+                    "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                    "-i", str(wm_path),
+                    "-filter_complex", fc,
+                    "-map", "[v]", "-map", "0:a",
+                    "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
+                    str(render_target),
+                ]
+            fc = (
+                f"color=c=#1D3519:s={out_w}x{out_h}:r=30:d={duration_sec:.3f}[bg];"
+                f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
+                f"[bg][waves]overlay=0:{wave_y}:shortest=1[base];"
+                f"[base][1:v]overlay=0:0:shortest=1[v]"
+            )
+            return [
+                "ffmpeg", "-y",
+                "-ss", f"{start_sec:.3f}",
+                "-t", f"{duration_sec:.3f}",
+                "-i", input_resolved,
+                "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                "-filter_complex", fc,
+                "-map", "[v]", "-map", "0:a",
+                "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
+                str(render_target),
+            ]
+
+        cmd = _build_render_cmd(crop_filter)
         proc = subprocess.run(cmd, cwd=str(tmp), capture_output=True, text=True)
+        if proc.returncode != 0 and fallback_crop_filter and fallback_crop_filter != crop_filter:
+            print(
+                f"[render_clip] Primary dynamic zoom FFmpeg pass failed ({_summarize_ffmpeg_stderr(proc.stderr)}); retrying with X-pan crop.",
+                file=sys.stderr,
+            )
+            cmd = _build_render_cmd(fallback_crop_filter)
+            proc = subprocess.run(cmd, cwd=str(tmp), capture_output=True, text=True)
+
         if proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg render failed: {proc.stderr[-1000:]}")
+            ff_bin = shutil.which("ffmpeg") or "ffmpeg"
+            raise RuntimeError(
+                f"FFmpeg ({ff_bin}) exited {proc.returncode}: {_summarize_ffmpeg_stderr(proc.stderr)}"
+            )
 
         if use_outro:
             outro_mp4 = tmp / "outro_bumper.mp4"
@@ -1889,7 +2879,7 @@ def render_clip(args: argparse.Namespace) -> None:
                     "-map", "[v]", "-map", "[a]",
                     "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
-                    str(out_path.resolve()),
+                    str(final_tmp),
                 ]
             else:
                 concat_cmd = [
@@ -1900,16 +2890,23 @@ def render_clip(args: argparse.Namespace) -> None:
                     "-map", "[v]",
                     "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                     "-movflags", "+faststart",
-                    str(out_path.resolve()),
+                    str(final_tmp),
                 ]
             cproc = subprocess.run(concat_cmd, cwd=str(tmp), capture_output=True, text=True)
             if cproc.returncode != 0:
-                raise RuntimeError(f"FFmpeg outro concat failed: {cproc.stderr[-800:]}")
+                raise RuntimeError(f"FFmpeg outro concat failed: {_summarize_ffmpeg_stderr(cproc.stderr)}")
+        else:
+            final_tmp = render_target
+
+        if not final_tmp.exists() or final_tmp.stat().st_size < 1000:
+            raise RuntimeError("Rendered MP4 output was empty or missing after FFmpeg exited 0.")
+        shutil.move(str(final_tmp), str(out_path.resolve()))
 
 
 def render_thumbnail(args: argparse.Namespace) -> None:
     from PIL import Image, ImageDraw, ImageFont
 
+    _require_input_file(args.input)
     style = json.loads(Path(args.style_json).read_text(encoding="utf-8")) if args.style_json and Path(args.style_json).exists() else {}
     aspect = style.get("aspectRatio", "9:16")
     out_w, out_h = ASPECT_RES.get(aspect, (1080, 1920))
@@ -1922,9 +2919,20 @@ def render_thumbnail(args: argparse.Namespace) -> None:
     facial_tracking = bool(style.get("facialTracking", True))
 
     track_points: list[dict] = []
-    if facial_tracking and args.face_track_json and Path(args.face_track_json).exists():
-        track_data = json.loads(Path(args.face_track_json).read_text(encoding="utf-8"))
-        track_points = track_data.get("points", [])
+    if facial_tracking:
+        if args.clip_track_json and Path(args.clip_track_json).exists():
+            try:
+                ct = json.loads(Path(args.clip_track_json).read_text(encoding="utf-8"))
+                if ct.get("points"):
+                    track_points = [
+                        {**p, "t": start_sec + float(p.get("t", 0.0))}
+                        for p in ct["points"]
+                    ]
+            except Exception:
+                track_points = []
+        if not track_points and args.face_track_json and Path(args.face_track_json).exists():
+            track_data = json.loads(Path(args.face_track_json).read_text(encoding="utf-8"))
+            track_points = track_data.get("points", [])
 
     def _interp_track_point(t_val: float) -> tuple[float, float, float]:
         if not track_points:
@@ -2130,20 +3138,34 @@ def render_thumbnail(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ambo AI face tracking, MP4 & cover thumbnail renderer")
-    parser.add_argument("--mode", required=True, choices=["track", "render", "thumbnail"])
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=["track", "track_clip", "detect_frame", "render", "thumbnail"],
+    )
     parser.add_argument("--input", required=True)
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--output", default="")
     parser.add_argument("--start-ms", type=int, default=0)
     parser.add_argument("--end-ms", type=int, default=30000)
+    parser.add_argument("--at-ms", type=int, default=0)
     parser.add_argument("--words-json")
     parser.add_argument("--style-json")
     parser.add_argument("--face-track-json")
+    parser.add_argument("--clip-track-json")
+    parser.add_argument("--tracking-mode")
+    parser.add_argument("--zoom-level")
+    parser.add_argument("--focus-json")
     parser.add_argument("--fonts-dir")
     parser.add_argument("--title")
     args = parser.parse_args()
 
     if args.mode == "track":
         track_faces(args.input, args.output)
+    elif args.mode == "track_clip":
+        run_track_clip_mode(args)
+    elif args.mode == "detect_frame":
+        res = detect_frame_faces(args.input, args.at_ms)
+        print(json.dumps(res), flush=True)
     elif args.mode == "thumbnail":
         render_thumbnail(args)
     else:

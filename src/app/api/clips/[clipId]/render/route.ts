@@ -4,7 +4,8 @@ import { db, ensureDbInitialized } from "@/lib/db";
 import { clips, sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
 import { enqueueClipRender, renderClipMp4 } from "@/lib/jobs/pipeline";
-import { isValidUuid, safeErrorResponse } from "@/lib/security";
+import { classifyRenderError } from "@/lib/render-errors";
+import { isValidUuid } from "@/lib/security";
 
 export async function POST(
   req: Request,
@@ -41,6 +42,17 @@ export async function POST(
     const outPath = await renderClipMp4(clipId);
     return NextResponse.json({ ok: true, renderStatus: "completed", renderedPath: outPath });
   } catch (err) {
-    return safeErrorResponse(err, "Clip rendering failed.");
+    console.error("[Clip Render Error]", err);
+    const classified = classifyRenderError(err);
+    const status =
+      classified.code === "MEDIA_OFFLINE"
+        ? 404
+        : classified.code === "MEDIA_ACCESS_DENIED"
+          ? 403
+          : 500;
+    return NextResponse.json(
+      { error: classified.message, code: classified.code, detail: classified.detail },
+      { status }
+    );
   }
 }

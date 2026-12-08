@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Crosshair,
   Download,
   Edit3,
   Film,
@@ -22,8 +23,10 @@ import {
   Scissors,
   Smile,
   Sparkles,
+  Target,
   Trash2,
   Type,
+  Users,
   Volume2,
   X,
   Zap,
@@ -38,7 +41,11 @@ import {
   type CaptionPosition,
   type CaptionSettings,
   type CaptionSize,
+  type ClipFocusPoint,
   type ClipMetadata,
+  type ClipTrackData,
+  type ClipTrackingMode,
+  type ClipZoomLevel,
   type FaceTrackData,
   type TranscriptSegment,
   type WatermarkPosition,
@@ -66,6 +73,7 @@ export interface ClipItem {
   renderStatus: string;
   renderedPath?: string | null;
   renderError?: string | null;
+  clipTrack?: ClipTrackData | null;
 }
 
 interface ClipStudioProps {
@@ -269,6 +277,23 @@ export function ClipStudio({
   const [duplicateExisting, setDuplicateExisting] = useState<ClipItem | null>(null);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
   const [retracking, setRetracking] = useState(false);
+  const [lastRenderError, setLastRenderError] = useState<{ error: string; detail?: string } | null>(
+    null
+  );
+  const [trackModalOpen, setTrackModalOpen] = useState(false);
+  const [trackAtSec, setTrackAtSec] = useState(0);
+  const [detectingFaces, setDetectingFaces] = useState(false);
+  const [detectedFrameSize, setDetectedFrameSize] = useState<{ width: number; height: number } | null>(
+    null
+  );
+  const [detectedFaces, setDetectedFaces] = useState<
+    Array<{ x: number; y: number; w: number; h: number; cx: number; cy: number; score: number }>
+  >([]);
+  const [trackModeDraft, setTrackModeDraft] = useState<ClipTrackingMode>("auto");
+  const [trackZoomDraft, setTrackZoomDraft] = useState<ClipZoomLevel>("auto");
+  const [trackFocusDraft, setTrackFocusDraft] = useState<ClipFocusPoint | null>(null);
+  const [savingClipTrack, setSavingClipTrack] = useState(false);
+  const trackVideoRef = useRef<HTMLVideoElement>(null);
   const [queueingIds, setQueueingIds] = useState<Set<string>>(() => new Set());
   const [queueingOutdated, setQueueingOutdated] = useState(false);
 
@@ -300,6 +325,9 @@ export function ClipStudio({
         showWatermark: activeClip.captionSettings?.showWatermark ?? false,
         watermarkPosition: activeClip.captionSettings?.watermarkPosition ?? "top-right",
         showOutroBumper: activeClip.captionSettings?.showOutroBumper ?? false,
+        trackingMode: activeClip.captionSettings?.trackingMode ?? "auto",
+        zoomLevel: activeClip.captionSettings?.zoomLevel ?? "auto",
+        focusPoint: activeClip.captionSettings?.focusPoint ?? null,
       });
       setTitleDraft(activeClip.title);
       setStartDraft((activeClip.startMs / 1000).toFixed(1));
@@ -307,6 +335,7 @@ export function ClipStudio({
       setPlayTimeSec(activeClip.startMs / 1000);
       setEditingWord(null);
       setSavedNotice(null);
+      setLastRenderError(null);
       if (videoRef.current) {
         videoRef.current.currentTime = activeClip.startMs / 1000;
         videoRef.current.pause();
@@ -380,19 +409,25 @@ export function ClipStudio({
   }, [clipWords, playTimeSec]);
 
   const currentFrameTransform = useMemo(() => {
-    if (!style.facialTracking || !faceTrack?.points?.length) {
+    const clipPts = activeClip?.clipTrack?.points;
+    const useClipTrack = Boolean(style.facialTracking && clipPts?.length && activeClip);
+    const pts = useClipTrack ? clipPts! : faceTrack?.points;
+    if (!style.facialTracking || !pts?.length) {
       return { enabled: false as const };
     }
-    const pts = faceTrack.points;
+    const lookupSec = useClipTrack
+      ? Math.max(0, playTimeSec - (activeClip?.startMs ?? 0) / 1000)
+      : playTimeSec;
+
     let interpCx = pts[0].centerX || 0.5;
     let interpCy = pts[0].centerY || 0.4;
     let interpZoom = pts[0].zoom ?? 1.15;
 
-    if (playTimeSec <= pts[0].t) {
+    if (lookupSec <= pts[0].t) {
       interpCx = pts[0].centerX || 0.5;
       interpCy = pts[0].centerY || 0.4;
       interpZoom = pts[0].zoom ?? 1.15;
-    } else if (playTimeSec >= pts[pts.length - 1].t) {
+    } else if (lookupSec >= pts[pts.length - 1].t) {
       const last = pts[pts.length - 1];
       interpCx = last.centerX || 0.5;
       interpCy = last.centerY || 0.4;
@@ -402,13 +437,13 @@ export function ClipStudio({
       let hi = pts.length - 1;
       while (hi - lo > 1) {
         const mid = (lo + hi) >> 1;
-        if (pts[mid].t <= playTimeSec) lo = mid;
+        if (pts[mid].t <= lookupSec) lo = mid;
         else hi = mid;
       }
       const a = pts[lo];
       const b = pts[hi];
       const span = b.t - a.t;
-      const u = span > 1e-4 ? (playTimeSec - a.t) / span : 0;
+      const u = span > 1e-4 ? (lookupSec - a.t) / span : 0;
       interpCx = (a.centerX || 0.5) + ((b.centerX || 0.5) - (a.centerX || 0.5)) * u;
       interpCy = (a.centerY || 0.4) + ((b.centerY || 0.4) - (a.centerY || 0.4)) * u;
       const az = a.zoom ?? 1.15;
@@ -416,7 +451,9 @@ export function ClipStudio({
       interpZoom = az + (bz - az) * u;
     }
 
-    const srcRatio = (faceTrack.width || 16) / Math.max(1, faceTrack.height || 9);
+    const trackW = (useClipTrack ? activeClip?.clipTrack?.width : faceTrack?.width) || 16;
+    const trackH = (useClipTrack ? activeClip?.clipTrack?.height : faceTrack?.height) || 9;
+    const srcRatio = trackW / Math.max(1, trackH);
     const targetRatio =
       style.aspectRatio === "9:16" ? 9 / 16 : style.aspectRatio === "1:1" ? 1 : 16 / 9;
     const wRel = srcRatio >= targetRatio ? srcRatio / targetRatio : 1;
@@ -434,7 +471,7 @@ export function ClipStudio({
       leftPct: Math.round(-(x0 * wRel * zoom * 100) * 100) / 100,
       topPct: Math.round(-(y0 * hRel * zoom * 100) * 100) / 100,
     };
-  }, [style.facialTracking, style.aspectRatio, faceTrack, playTimeSec]);
+  }, [style.facialTracking, style.aspectRatio, activeClip, faceTrack, playTimeSec]);
 
   const persistStyle = async (next: CaptionSettings, applyToAll = false) => {
     setStyle(next);
@@ -690,6 +727,89 @@ export function ClipStudio({
     }
   };
 
+  const handleDetectFacesAt = async (sec: number, clipIdOverride?: string) => {
+    const cid = clipIdOverride || activeClip?.id;
+    if (!cid) return;
+    setDetectingFaces(true);
+    try {
+      const res = await fetch(`/api/clips/${cid}/track?detectAt=${sec.toFixed(2)}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not detect people on frame.");
+      if (data.width && data.height) {
+        setDetectedFrameSize({ width: data.width, height: data.height });
+      }
+      setDetectedFaces(Array.isArray(data.faces) ? data.faces : []);
+    } catch (err) {
+      setDetectedFaces([]);
+      toastError(err instanceof Error ? err.message : "Could not detect people on frame.");
+    } finally {
+      setDetectingFaces(false);
+    }
+  };
+
+  const openTrackModal = () => {
+    if (!activeClip) return;
+    const minSec = activeClip.startMs / 1000;
+    const maxSec = activeClip.endMs / 1000;
+    const clampedSec = Math.max(minSec, Math.min(maxSec, playTimeSec || minSec));
+    setTrackAtSec(clampedSec);
+    setTrackModeDraft(
+      activeClip.clipTrack?.trackingMode ||
+        activeClip.captionSettings?.trackingMode ||
+        "auto"
+    );
+    setTrackZoomDraft(
+      activeClip.clipTrack?.zoomLevel ||
+        activeClip.captionSettings?.zoomLevel ||
+        "auto"
+    );
+    setTrackFocusDraft(
+      activeClip.clipTrack?.focusPoint ||
+        activeClip.captionSettings?.focusPoint ||
+        null
+    );
+    setDetectedFaces([]);
+    setTrackModalOpen(true);
+    void handleDetectFacesAt(clampedSec, activeClip.id);
+  };
+
+  const handleSaveClipTrack = async () => {
+    if (!activeClip) return;
+    if (trackModeDraft !== "auto" && !trackFocusDraft) {
+      toastError("Click a person or spot on the video frame first.");
+      return;
+    }
+    setSavingClipTrack(true);
+    try {
+      const res = await fetch(`/api/clips/${activeClip.id}/track`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          trackingMode: trackModeDraft,
+          zoomLevel: trackZoomDraft,
+          focusPoint: trackFocusDraft,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Could not update clip tracking.");
+      }
+      setStyle((prev) => ({
+        ...prev,
+        trackingMode: trackModeDraft,
+        zoomLevel: trackZoomDraft,
+        focusPoint: trackFocusDraft,
+      }));
+      setTrackModalOpen(false);
+      success("Clip speaker tracking updated.");
+      onClipsChanged();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not update clip tracking.");
+    } finally {
+      setSavingClipTrack(false);
+    }
+  };
+
   const handleRetrackSpeaker = async () => {
     setRetracking(true);
     try {
@@ -730,12 +850,20 @@ export function ClipStudio({
     if (!activeClip) return;
     setRenderingId(activeClip.id);
     setSavedNotice(null);
+    setLastRenderError(null);
+    let attemptedRender = false;
     try {
       if (!(activeClip.renderStatus === "completed" && activeClip.renderedPath)) {
+        attemptedRender = true;
         const res = await fetch(`/api/clips/${activeClip.id}/render`, { method: "POST" });
         if (!res.ok) {
           const d = await res.json().catch(() => ({}));
-          throw new Error(d.error || "Clip rendering failed");
+          const msg = d.error || "Clip rendering failed";
+          setLastRenderError({
+            error: msg,
+            detail: typeof d.detail === "string" ? d.detail : undefined,
+          });
+          throw new Error(msg);
         }
         onClipsChanged();
       }
@@ -746,9 +874,14 @@ export function ClipStudio({
         onSavedToFolder: (info) => setSavedNotice(info),
       });
     } catch (err) {
-      toastError(err instanceof Error ? err.message : "Render failed.");
+      const msg = err instanceof Error ? err.message : "Render failed.";
+      setLastRenderError((prev) => prev ?? { error: msg });
+      toastError(msg);
     } finally {
       setRenderingId(null);
+      if (attemptedRender) {
+        onClipsChanged();
+      }
     }
   };
 
@@ -947,7 +1080,7 @@ export function ClipStudio({
     filteredClips,
     playTimeSec,
     durationSec,
-    blocked: Boolean(deleteTarget || createModalOpen || renaming),
+    blocked: Boolean(deleteTarget || createModalOpen || trackModalOpen || renaming),
     togglePlay,
     handleTrimRange,
     onSelectClip,
@@ -2132,11 +2265,6 @@ export function ClipStudio({
                         Reveal MP4
                       </button>
                     )}
-                    {activeClip.renderStatus === "error" && activeClip.renderError && (
-                      <span className="max-w-xs truncate text-[11px] text-rose-700" title={activeClip.renderError}>
-                        {activeClip.renderError}
-                      </span>
-                    )}
                   </div>
 
                   <div className="flex items-center gap-1.5">
@@ -2163,6 +2291,28 @@ export function ClipStudio({
                     </button>
                   </div>
                 </div>
+
+                {(lastRenderError || (activeClip.renderStatus === "error" && activeClip.renderError)) && (
+                  <div
+                    role="alert"
+                    className="mt-2.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="font-medium leading-snug">
+                          {lastRenderError?.error || activeClip.renderError}
+                        </p>
+                        {lastRenderError?.detail &&
+                          lastRenderError.detail !== lastRenderError.error && (
+                            <p className="break-words font-mono text-[10px] leading-relaxed text-rose-700/90">
+                              {lastRenderError.detail}
+                            </p>
+                          )}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2357,34 +2507,62 @@ export function ClipStudio({
                   />
                 </div>
 
-                {style.facialTracking && isVideo && !mediaMissingExternal && (
-                  <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] px-3 py-2 text-xs">
-                    <div className="min-w-0">
-                      <p className="font-medium text-[#0D1F28]">Fixed-camera speaker tracking</p>
-                      <p className="text-[11px] text-[#4E6470]">
-                        {(faceTrack?.trackerVersion ?? 0) >= 3
-                          ? "Active speaker follow & zoom ready (v3)"
-                          : "Re-scan video with improved speaker tracking & zoom"}
-                      </p>
+                {style.facialTracking && isVideo && !mediaMissingExternal && activeClip && (
+                  <div className="space-y-2 rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-medium text-[#0D1F28]">
+                          Fixed-camera speaker tracking
+                        </p>
+                        <p className="text-[11px] text-[#4E6470]">
+                          {(() => {
+                            const mode =
+                              activeClip.clipTrack?.trackingMode ||
+                              style.trackingMode ||
+                              "auto";
+                            const zoom =
+                              activeClip.clipTrack?.zoomLevel || style.zoomLevel || "auto";
+                            const modeLabel =
+                              mode === "target"
+                                ? "Following selected speaker"
+                                : mode === "fixed"
+                                ? "Locked on chosen spot"
+                                : "Auto active speaker";
+                            const zoomLabel =
+                              zoom === "closer"
+                                ? "Closer zoom"
+                                : zoom === "off"
+                                ? "Zoom off (1.0x)"
+                                : "Natural dynamic zoom";
+                            return `${modeLabel} · ${zoomLabel}`;
+                          })()}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={openTrackModal}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#1D3519] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#274622]"
+                        >
+                          <Crosshair className="h-3 w-3" aria-hidden="true" />
+                          Pick speaker / Adjust tracking
+                        </button>
+                        <button
+                          type="button"
+                          disabled={retracking}
+                          onClick={() => void handleRetrackSpeaker()}
+                          title="Re-scan entire video with multi-person auto speaker tracking"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#D5E1E6] bg-white px-2.5 py-1 text-[11px] font-medium text-[#002A3C] hover:bg-[#F3F5F7] disabled:opacity-60"
+                        >
+                          {retracking ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                          )}
+                          {retracking ? "Tracking..." : "Re-scan all"}
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={retracking}
-                      onClick={() => void handleRetrackSpeaker()}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-3 py-1 text-[11px] font-medium text-[#002A3C] hover:bg-[#F3F5F7] disabled:opacity-60"
-                    >
-                      {retracking ? (
-                        <>
-                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                          Tracking...
-                        </>
-                      ) : (
-                        <>
-                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                          Re-track speaker
-                        </>
-                      )}
-                    </button>
                   </div>
                 )}
 
@@ -2721,6 +2899,299 @@ export function ClipStudio({
                   >
                     {creatingCustom && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                     Create clip
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {trackModalOpen && activeClip && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="track-picker-title"
+          onClick={() => !savingClipTrack && setTrackModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-3xl overflow-hidden rounded-2xl border border-[#E5EAEF] bg-white shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#EDF1F4] px-5 py-3.5">
+              <div>
+                <h4 id="track-picker-title" className="text-sm font-semibold text-[#0D1F28]">
+                  Adjust Speaker Tracking &amp; Zoom — {activeClip.title}
+                </h4>
+                <p className="text-[11px] text-[#4E6470]">
+                  Click a detected person or anywhere on the video to tell Ambo who to keep centered in this clip.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingClipTrack}
+                onClick={() => setTrackModalOpen(false)}
+                className="rounded-lg p-1 text-[#70848F] hover:bg-[#F3F5F7] hover:text-[#0D1F28]"
+                aria-label="Close speaker picker"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5">
+              {/* Full landscape video + interactive click & face overlay */}
+              <div className="relative mx-auto aspect-video w-full overflow-hidden rounded-xl border border-[#D5E1E6] bg-black">
+                <video
+                  ref={trackVideoRef}
+                  src={mediaUrl}
+                  muted
+                  playsInline
+                  preload="metadata"
+                  onLoadedMetadata={() => {
+                    if (trackVideoRef.current) {
+                      trackVideoRef.current.currentTime = trackAtSec;
+                    }
+                  }}
+                  className="h-full w-full object-contain"
+                />
+
+                {/* Click-anywhere target + visual guides overlay */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label="Click anywhere on the frame to select tracking target"
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const x = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / rect.width));
+                    const y = Math.max(0.02, Math.min(0.98, (e.clientY - rect.top) / rect.height));
+                    setTrackFocusDraft({ x, y, tSec: trackAtSec });
+                    if (trackModeDraft === "auto") {
+                      setTrackModeDraft("target");
+                    }
+                  }}
+                  className="absolute inset-0 cursor-crosshair"
+                >
+                  {/* Translucent crop framing preview box around selected focus point */}
+                  {trackFocusDraft && (() => {
+                    const srcRatio =
+                      (detectedFrameSize?.width || faceTrack?.width || 16) /
+                      Math.max(1, detectedFrameSize?.height || faceTrack?.height || 9);
+                    const tgtRatio =
+                      style.aspectRatio === "9:16"
+                        ? 9 / 16
+                        : style.aspectRatio === "1:1"
+                        ? 1
+                        : 16 / 9;
+                    const zoomMul =
+                      trackZoomDraft === "closer"
+                        ? 1.38
+                        : trackZoomDraft === "off"
+                        ? 1.0
+                        : 1.15;
+                    const boxW = Math.min(
+                      1,
+                      (srcRatio >= tgtRatio ? tgtRatio / srcRatio : 1) / zoomMul
+                    );
+                    const boxH = Math.min(
+                      1,
+                      (srcRatio >= tgtRatio ? 1 : srcRatio / tgtRatio) / zoomMul
+                    );
+                    const leftFrac = Math.max(0, Math.min(1 - boxW, trackFocusDraft.x - boxW / 2));
+                    const topFrac = Math.max(0, Math.min(1 - boxH, trackFocusDraft.y - 0.34 * boxH));
+                    return (
+                      <div
+                        className="pointer-events-none absolute rounded-lg border-2 border-dashed border-[#BDD630] bg-[#BDD630]/10 shadow-[0_0_0_9999px_rgba(0,0,0,0.28)] transition-all duration-150"
+                        style={{
+                          left: `${leftFrac * 100}%`,
+                          top: `${topFrac * 100}%`,
+                          width: `${boxW * 100}%`,
+                          height: `${boxH * 100}%`,
+                        }}
+                      />
+                    );
+                  })()}
+
+                  {/* Detected faces */}
+                  {detectedFaces.map((face, idx) => {
+                    const isSelected =
+                      trackFocusDraft &&
+                      Math.abs(trackFocusDraft.x - face.cx) < Math.max(face.w * 0.7, 0.06) &&
+                      Math.abs(trackFocusDraft.y - face.cy) < Math.max(face.h * 0.7, 0.08);
+                    return (
+                      <button
+                        key={`${idx}-${face.cx.toFixed(3)}`}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setTrackFocusDraft({ x: face.cx, y: face.cy, tSec: trackAtSec });
+                          if (trackModeDraft === "auto") {
+                            setTrackModeDraft("target");
+                          }
+                        }}
+                        style={{
+                          left: `${face.x * 100}%`,
+                          top: `${face.y * 100}%`,
+                          width: `${face.w * 100}%`,
+                          height: `${face.h * 100}%`,
+                        }}
+                        className={`absolute rounded-lg border-2 transition ${
+                          isSelected
+                            ? "border-[#BDD630] bg-[#BDD630]/20 ring-2 ring-[#BDD630]/70"
+                            : "border-white/85 bg-white/10 hover:border-[#BDD630]"
+                        }`}
+                      >
+                        <span
+                          className={`-top-5 left-0 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold shadow-sm ${
+                            isSelected
+                              ? "bg-[#BDD630] text-[#1D3519]"
+                              : "bg-black/75 text-white"
+                          }`}
+                          style={{ position: "absolute" }}
+                        >
+                          Person {idx + 1}
+                        </span>
+                      </button>
+                    );
+                  })}
+
+                  {/* Active crosshair pin */}
+                  {trackFocusDraft && (
+                    <div
+                      className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
+                      style={{
+                        left: `${trackFocusDraft.x * 100}%`,
+                        top: `${trackFocusDraft.y * 100}%`,
+                      }}
+                    >
+                      <div className="flex h-7 w-7 items-center justify-center rounded-full border-2 border-white bg-[#1D3519] text-[#BDD630] shadow-md">
+                        <Target className="h-3.5 w-3.5" aria-hidden="true" />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Scrubber inside clip range + Detect faces */}
+              <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] px-3 py-2">
+                <label htmlFor="track-frame-scrub" className="text-[11px] font-medium text-[#4E6470]">
+                  Frame time ({fmtMs(Math.round(trackAtSec * 1000))})
+                </label>
+                <input
+                  id="track-frame-scrub"
+                  type="range"
+                  min={activeClip.startMs / 1000}
+                  max={Math.max(activeClip.startMs / 1000 + 0.2, activeClip.endMs / 1000)}
+                  step={0.1}
+                  value={trackAtSec}
+                  onChange={(e) => {
+                    const nextSec = Number(e.target.value);
+                    setTrackAtSec(nextSec);
+                    if (trackVideoRef.current) {
+                      trackVideoRef.current.currentTime = nextSec;
+                    }
+                  }}
+                  className="min-w-[140px] flex-1 accent-[#1D3519]"
+                />
+                <button
+                  type="button"
+                  disabled={detectingFaces}
+                  onClick={() => void handleDetectFacesAt(trackAtSec)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-3 py-1 text-[11px] font-medium text-[#002A3C] hover:bg-[#F3F5F7] disabled:opacity-60"
+                >
+                  {detectingFaces ? (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Users className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  {detectingFaces ? "Scanning..." : "Detect people on frame"}
+                </button>
+              </div>
+
+              {/* Mode & Zoom controls */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-[#4E6470]">Tracking mode</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: "auto", label: "Auto active speaker" },
+                        { id: "target", label: "Follow selected person" },
+                        { id: "fixed", label: "Lock spot" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setTrackModeDraft(opt.id)}
+                        className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                          trackModeDraft === opt.id
+                            ? "bg-[#1D3519] text-white"
+                            : "bg-[#F3F5F7] text-[#0D1F28] hover:bg-[#E5EAEF]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-[#4E6470]">Dynamic close-up zoom</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: "auto", label: "Natural (Auto)" },
+                        { id: "closer", label: "Closer crop" },
+                        { id: "off", label: "Off (1.0x)" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setTrackZoomDraft(opt.id)}
+                        className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                          trackZoomDraft === opt.id
+                            ? "bg-[#002A3C] text-white"
+                            : "bg-[#F3F5F7] text-[#0D1F28] hover:bg-[#E5EAEF]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EDF1F4] pt-3">
+                <p className="text-[11px] text-[#70848F]">
+                  {trackModeDraft === "auto"
+                    ? "Scores mouth activity & torso persistence to focus on the active speaker."
+                    : trackModeDraft === "target"
+                    ? trackFocusDraft
+                      ? `Locked onto person near (${Math.round(trackFocusDraft.x * 100)}%, ${Math.round(trackFocusDraft.y * 100)}%) at ${fmtMs(Math.round(trackFocusDraft.tSec * 1000))}.`
+                      : "Click the person you want to track on the video frame."
+                    : trackFocusDraft
+                    ? `Camera fixed at (${Math.round(trackFocusDraft.x * 100)}%, ${Math.round(trackFocusDraft.y * 100)}%).`
+                    : "Click anywhere on the video frame to lock the crop."}
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingClipTrack}
+                    onClick={() => setTrackModalOpen(false)}
+                    className="rounded-full border border-[#D5E1E6] bg-white px-3.5 py-1.5 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingClipTrack || (trackModeDraft !== "auto" && !trackFocusDraft)}
+                    onClick={() => void handleSaveClipTrack()}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#1D3519] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#274622] disabled:opacity-50"
+                  >
+                    {savingClipTrack && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                    {savingClipTrack ? "Re-tracking..." : "Apply & Re-track Clip"}
                   </button>
                 </div>
               </div>

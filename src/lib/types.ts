@@ -19,6 +19,15 @@ export type AspectRatio = "9:16" | "1:1" | "16:9";
 
 export type WatermarkPosition = "top-right" | "top-left" | "bottom-right";
 
+export type ClipTrackingMode = "auto" | "target" | "fixed";
+export type ClipZoomLevel = "auto" | "closer" | "off";
+
+export interface ClipFocusPoint {
+  x: number; // 0..1 normalized landscape X
+  y: number; // 0..1 normalized landscape Y
+  tSec: number; // sermon timestamp in seconds where user clicked
+}
+
 export interface CaptionSettings {
   typography: CaptionTypography;
   aspectRatio: AspectRatio;
@@ -30,6 +39,9 @@ export interface CaptionSettings {
   highlights: boolean; // Karaoke highlighting
   highlightColorHex: string;
   facialTracking: boolean;
+  trackingMode?: ClipTrackingMode;
+  zoomLevel?: ClipZoomLevel;
+  focusPoint?: ClipFocusPoint | null;
   showCaptions?: boolean;
   uppercase?: boolean;
   showWatermark?: boolean;
@@ -365,6 +377,18 @@ export interface FaceTrackData {
   fps: number;
   duration: number;
   trackerVersion?: number;
+  points: { t: number; centerX: number; centerY: number; zoom?: number; detected: boolean }[];
+}
+
+export interface ClipTrackData {
+  startMs: number;
+  endMs: number;
+  width: number;
+  height: number;
+  trackingMode: ClipTrackingMode;
+  zoomLevel: ClipZoomLevel;
+  focusPoint?: ClipFocusPoint | null;
+  trackerVersion: number;
   points: { t: number; centerX: number; centerY: number; zoom?: number; detected: boolean }[];
 }
 
