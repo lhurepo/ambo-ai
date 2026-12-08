@@ -958,6 +958,51 @@ function registerIpcHandlers(): void {
     return { cancelled: false, path: result.filePaths[0] };
   });
 
+  ipcMain.handle("ambo:pick-media-file", async (_event, customTitle?: string) => {
+    if (!mainWindow) return { cancelled: true };
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: customTitle || "Choose Video or Audio File",
+      properties: ["openFile"],
+      filters: [
+        {
+          name: "Video & Audio",
+          extensions: [
+            "mp4",
+            "mov",
+            "m4v",
+            "mkv",
+            "webm",
+            "avi",
+            "mxf",
+            "mts",
+            "m2ts",
+            "mp3",
+            "wav",
+            "m4a",
+            "aac",
+            "flac",
+            "ogg",
+          ],
+        },
+        { name: "All Files", extensions: ["*"] },
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { cancelled: true };
+    }
+    const filePath = result.filePaths[0];
+    let sizeBytes = 0;
+    try {
+      sizeBytes = fs.statSync(filePath).size;
+    } catch {}
+    return {
+      cancelled: false,
+      path: filePath,
+      fileName: path.basename(filePath),
+      sizeBytes,
+    };
+  });
+
   ipcMain.handle("ambo:reveal-in-folder", async (_event, targetPath: string) => {
     if (!targetPath || !targetPath.trim()) return false;
     const resolved = path.resolve(

@@ -14,19 +14,24 @@ import {
   Pause,
   Play,
   Plus,
+  Smile,
   Sparkles,
   Trash2,
   Type,
+  Volume2,
+  Zap,
 } from "lucide-react";
 import {
   DEFAULT_CAPTION_SETTINGS,
   FONT_OPTIONS,
   OVERLAY_COLOR_THEMES,
   type AspectRatio,
+  type AudioSignalsData,
   type CaptionBgStyle,
   type CaptionPosition,
   type CaptionSettings,
   type CaptionSize,
+  type ClipMetadata,
   type FaceTrackData,
   type TranscriptSegment,
   type WatermarkPosition,
@@ -50,6 +55,7 @@ export interface ClipItem {
   endMs: number;
   transcriptExcerpt: string;
   captionSettings: CaptionSettings;
+  metadata?: ClipMetadata;
   renderStatus: string;
   renderedPath?: string | null;
   renderError?: string | null;
@@ -62,6 +68,8 @@ interface ClipStudioProps {
   durationSec: number;
   segments: TranscriptSegment[];
   faceTrack: FaceTrackData | null;
+  audioSignals?: AudioSignalsData | null;
+  mediaMissingExternal?: boolean;
   clips: ClipItem[];
   selectedClipId: string | null;
   onSelectClip: (id: string) => void;
@@ -80,9 +88,25 @@ const GARDEN_SWATCHES = [
 
 function fmtMs(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(s / 60);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   const rem = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
   return `${m}:${String(rem).padStart(2, "0")}`;
+}
+
+function fmtClockSec(sec: number): string {
+  return fmtMs(sec * 1000);
+}
+
+function SignalIcon({ type }: { type: string }) {
+  if (type === "laughter") return <Smile className="h-3 w-3 text-amber-600" aria-hidden="true" />;
+  if (type === "applause" || type === "cheering") {
+    return <Sparkles className="h-3 w-3 text-teal-700" aria-hidden="true" />;
+  }
+  if (type === "high_energy") return <Zap className="h-3 w-3 text-[#1D3519]" aria-hidden="true" />;
+  if (type === "dramatic_pause") return <Volume2 className="h-3 w-3 text-[#002A3C]" aria-hidden="true" />;
+  return <Sparkles className="h-3 w-3 text-[#002A3C]" aria-hidden="true" />;
 }
 
 function ToggleRow({
@@ -130,6 +154,8 @@ export function ClipStudio({
   durationSec,
   segments,
   faceTrack,
+  audioSignals = null,
+  mediaMissingExternal = false,
   clips,
   selectedClipId,
   onSelectClip,
@@ -139,6 +165,7 @@ export function ClipStudio({
 }: ClipStudioProps) {
   const { success, error: toastError } = useToast();
   const [catFilter, setCatFilter] = useState("All");
+  const [sortBy, setSortBy] = useState<"timeline" | "score">("timeline");
   const [findingMore, setFindingMore] = useState(false);
   const [renderingId, setRenderingId] = useState<string | null>(null);
   const [savingStyle, setSavingStyle] = useState(false);
@@ -509,14 +536,43 @@ export function ClipStudio({
     );
   };
 
-  const filteredClips = clips.filter((c) => {
-    if (catFilter === "All") return true;
-    if (catFilter === "My Clips") return c.category === "userCreated";
-    return c.category === catFilter;
-  });
+  const totalTimelineSec = useMemo(() => {
+    const maxClipEnd = clips.reduce((acc, c) => Math.max(acc, c.endMs / 1000), 0);
+    return Math.max(1, durationSec || 0, maxClipEnd);
+  }, [durationSec, clips]);
+
+  const reactionEventCount = audioSignals?.events?.length || 0;
+
+  const filteredClips = useMemo(() => {
+    const base = clips.filter((c) => {
+      if (catFilter === "All") return true;
+      if (catFilter === "My Clips") return c.category === "userCreated";
+      if (catFilter === "Reactions") {
+        return Boolean(
+          c.metadata?.signals?.some(
+            (s) => s.type === "laughter" || s.type === "applause" || s.type === "cheering"
+          )
+        );
+      }
+      return c.category === catFilter;
+    });
+    if (sortBy === "score") {
+      return [...base].sort((a, b) => (b.metadata?.score ?? 0) - (a.metadata?.score ?? 0));
+    }
+    return [...base].sort((a, b) => a.startMs - b.startMs);
+  }, [clips, catFilter, sortBy]);
 
   const activeFont =
     FONT_OPTIONS.find((f) => f.id === style.typography) || FONT_OPTIONS[0];
+
+  const seekActiveClipTo = (targetSec: number) => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.currentTime = targetSec;
+    setPlayTimeSec(targetSec);
+    el.play().catch(() => {});
+    setIsPlaying(true);
+  };
 
   const togglePlay = () => {
     const el = videoRef.current;
@@ -546,7 +602,16 @@ export function ClipStudio({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E5EAEF] bg-white px-4 py-3">
         <div className="flex flex-wrap items-center gap-1 rounded-full bg-[#F3F5F7] p-1 text-xs">
-          {["All", "Application", "Inspirational", "Pastoral", "Teaching", "My Clips"].map((cat) => (
+          {[
+            "All",
+            "Reactions",
+            "Humor & Story",
+            "Application",
+            "Inspirational",
+            "Pastoral",
+            "Teaching",
+            "My Clips",
+          ].map((cat) => (
             <button
               key={cat}
               type="button"
@@ -563,6 +628,28 @@ export function ClipStudio({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {clips.length > 1 && (
+            <div className="flex items-center rounded-full border border-[#E5EAEF] bg-[#FAFBFD] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSortBy("timeline")}
+                className={`rounded-full px-2.5 py-1 font-medium transition ${
+                  sortBy === "timeline" ? "bg-white text-[#0D1F28] shadow-sm" : "text-[#4E6470]"
+                }`}
+              >
+                Timeline
+              </button>
+              <button
+                type="button"
+                onClick={() => setSortBy("score")}
+                className={`rounded-full px-2.5 py-1 font-medium transition ${
+                  sortBy === "score" ? "bg-white text-[#0D1F28] shadow-sm" : "text-[#4E6470]"
+                }`}
+              >
+                Top scored
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={onOpenTranscriptTab}
@@ -659,21 +746,106 @@ export function ClipStudio({
         </div>
       ) : (
         <div className="space-y-4">
+          {/* Full-Video Clip Map & Reaction Overview */}
+          <div className="rounded-2xl border border-[#E5EAEF] bg-white p-3.5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[#0D1F28]">
+                  {clips.length} clip{clips.length === 1 ? "" : "s"}
+                </span>
+                <span className="text-[#4E6470]">· {fmtClockSec(totalTimelineSec)} total</span>
+                {reactionEventCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                    <Smile className="h-3 w-3" aria-hidden="true" />
+                    {reactionEventCount} audience reaction{reactionEventCount === 1 ? "" : "s"} detected
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-3 text-[10px] text-[#70848F]">
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full bg-[#1D3519]" /> Selected clip
+                </span>
+                {reactionEventCount > 0 && (
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-amber-500" /> Reaction peak
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="relative h-6 w-full overflow-hidden rounded-lg border border-[#E5EAEF] bg-[#FAFBFD]">
+              {clips.map((c) => {
+                const leftPct = Math.max(
+                  0,
+                  Math.min(98, (c.startMs / (totalTimelineSec * 1000)) * 100)
+                );
+                const widthPct = Math.max(
+                  1.5,
+                  Math.min(100 - leftPct, ((c.endMs - c.startMs) / (totalTimelineSec * 1000)) * 100)
+                );
+                const isActive = activeClip?.id === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => onSelectClip(c.id)}
+                    title={`${c.title} (${c.metadata?.positionSection || ""} · ${fmtMs(c.startMs)}–${fmtMs(c.endMs)})`}
+                    className={`absolute top-1 h-3 rounded-sm transition ${
+                      isActive
+                        ? "z-10 bg-[#1D3519] ring-2 ring-[#BDD630]"
+                        : "bg-[#002A3C]/45 hover:bg-[#002A3C]/75"
+                    }`}
+                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                  />
+                );
+              })}
+              {audioSignals?.events?.map((ev, idx) => {
+                const leftPct = Math.max(
+                  0.5,
+                  Math.min(99.5, (ev.peakSec / totalTimelineSec) * 100)
+                );
+                return (
+                  <span
+                    key={`${ev.type}-${idx}`}
+                    title={`${ev.type} @ ${fmtClockSec(ev.peakSec)} (${Math.round(ev.confidence * 100)}%)`}
+                    className={`pointer-events-none absolute bottom-1 h-1.5 w-1.5 -translate-x-1/2 rounded-full ${
+                      ev.type === "laughter" ? "bg-amber-500" : "bg-teal-600"
+                    }`}
+                    style={{ left: `${leftPct}%` }}
+                  />
+                );
+              })}
+            </div>
+            <div className="mt-1 flex justify-between text-[10px] text-[#70848F]">
+              <span>0:00 · Beginning</span>
+              <span>Middle</span>
+              <span>Ending · {fmtClockSec(totalTimelineSec)}</span>
+            </div>
+          </div>
+
           <div className="flex gap-3 overflow-x-auto pb-1">
             {filteredClips.map((c) => {
               const selected = activeClip?.id === c.id;
+              const startRatio = Math.max(
+                0,
+                Math.min(97, (c.startMs / (totalTimelineSec * 1000)) * 100)
+              );
+              const lenRatio = Math.max(
+                3,
+                Math.min(100 - startRatio, ((c.endMs - c.startMs) / (totalTimelineSec * 1000)) * 100)
+              );
+              const meta = c.metadata;
               return (
                 <div
                   key={c.id}
                   onClick={() => onSelectClip(c.id)}
-                  className={`w-64 shrink-0 cursor-pointer rounded-xl border p-3.5 transition ${
+                  className={`w-72 shrink-0 cursor-pointer rounded-xl border p-3.5 transition ${
                     selected
                       ? "border-[#002A3C] bg-[#EBF4F7]"
                       : "border-[#E5EAEF] bg-white hover:bg-[#FAFBFD]"
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <input
                         type="checkbox"
                         checked={batchSelectedIds.includes(c.id)}
@@ -682,14 +854,24 @@ export function ClipStudio({
                         aria-label={`Select ${c.title} for batch export`}
                         className="h-3.5 w-3.5 rounded accent-[#1D3519]"
                       />
-                      <span className="rounded-full border border-[#E5EAEF] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#002A3C]">
+                      <span className="rounded-full border border-[#E5EAEF] bg-white px-2 py-0.5 text-[10px] font-medium text-[#002A3C]">
                         {c.category === "userCreated" ? "My Clip" : c.category}
                       </span>
+                      {meta?.positionSection && (
+                        <span className="rounded-full bg-[#F4F2E6] px-2 py-0.5 text-[10px] font-medium text-[#1D3519]">
+                          {meta.positionSection} · {meta.positionPercent}%
+                        </span>
+                      )}
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-[11px] text-[#4E6470]">
-                        {fmtMs(c.startMs)} – {fmtMs(c.endMs)}
-                      </span>
+                    <div className="flex items-center gap-1">
+                      {typeof meta?.score === "number" && (
+                        <span
+                          title="Multimodal highlight score"
+                          className="rounded-full bg-[#1D3519] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#BDD630]"
+                        >
+                          {meta.score}
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -703,10 +885,54 @@ export function ClipStudio({
                       </button>
                     </div>
                   </div>
-                  <p className="mt-2 truncate text-sm font-semibold text-[#0D1F28]">{c.title}</p>
-                  {c.transcriptExcerpt && (
-                    <p className="mt-1 line-clamp-2 text-xs text-[#4E6470]">{c.transcriptExcerpt}</p>
+
+                  {/* Mini position bar */}
+                  <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-[#E5EAEF]">
+                    <div
+                      className="h-full rounded-full bg-[#1D3519]"
+                      style={{ marginLeft: `${startRatio}%`, width: `${lenRatio}%` }}
+                    />
+                  </div>
+
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <p className="truncate text-sm font-semibold text-[#0D1F28]">{c.title}</p>
+                    <span className="shrink-0 font-mono text-[10px] text-[#4E6470]">
+                      {fmtMs(c.startMs)}–{fmtMs(c.endMs)} · {Math.max(1, Math.round((c.endMs - c.startMs) / 1000))}s
+                    </span>
+                  </div>
+
+                  {(meta?.topic || meta?.theme) && (
+                    <div className="mt-1.5 flex flex-wrap gap-1 text-[10px]">
+                      {meta.topic && (
+                        <span className="truncate rounded bg-white/90 px-1.5 py-0.5 font-medium text-[#0D1F28]">
+                          {meta.topic}
+                        </span>
+                      )}
+                      {meta.theme && meta.theme !== meta.topic && (
+                        <span className="truncate rounded bg-white/70 px-1.5 py-0.5 text-[#4E6470]">
+                          {meta.theme}
+                        </span>
+                      )}
+                    </div>
                   )}
+
+                  {meta?.signals && meta.signals.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {meta.signals.slice(0, 3).map((sig, idx) => (
+                        <span
+                          key={`${sig.type}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded-full border border-[#E5EAEF] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#0D1F28]"
+                        >
+                          <SignalIcon type={sig.type} />
+                          {sig.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="mt-1.5 line-clamp-2 text-xs text-[#4E6470]">
+                    {meta?.overview || c.transcriptExcerpt}
+                  </p>
                 </div>
               );
             })}
@@ -715,6 +941,11 @@ export function ClipStudio({
           <div className="grid grid-cols-1 gap-5 md:grid-cols-12">
             {activeClip && (
               <div className="flex min-w-0 flex-col items-center rounded-2xl border border-[#E5EAEF] bg-white p-5 md:col-span-6">
+                {mediaMissingExternal && (
+                  <div className="mb-3 w-full rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    External drive disconnected. Preview &amp; MP4 rendering require reconnecting the drive.
+                  </div>
+                )}
                 <div className="mb-3 flex w-full items-center justify-between gap-2">
                   {renaming ? (
                     <div className="flex flex-1 items-center gap-1.5">
@@ -855,6 +1086,84 @@ export function ClipStudio({
                     )}
                   </button>
                 </div>
+
+                {/* High-level Clip Overview & Position Details */}
+                {activeClip.metadata && (
+                  <div className="mt-4 w-full rounded-xl border border-[#E5EAEF] bg-[#FAFBFD] p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-[#0D1F28]">
+                        {activeClip.metadata.positionSection} ({activeClip.metadata.positionPercent}% through video)
+                      </span>
+                      <span className="font-mono text-[11px] text-[#4E6470]">
+                        {fmtMs(activeClip.startMs)} – {fmtMs(activeClip.endMs)}
+                      </span>
+                    </div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#E5EAEF]">
+                      <div
+                        className="h-full rounded-full bg-[#1D3519]"
+                        style={{
+                          marginLeft: `${Math.max(
+                            0,
+                            Math.min(97, (activeClip.startMs / (totalTimelineSec * 1000)) * 100)
+                          )}%`,
+                          width: `${Math.max(
+                            3,
+                            ((activeClip.endMs - activeClip.startMs) / (totalTimelineSec * 1000)) * 100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+
+                    <div className="mt-2.5 flex flex-wrap gap-1.5 text-[11px]">
+                      <span className="rounded-md border border-[#E5EAEF] bg-white px-2 py-0.5 text-[#0D1F28]">
+                        <strong className="font-semibold">Topic:</strong> {activeClip.metadata.topic}
+                      </span>
+                      <span className="rounded-md border border-[#E5EAEF] bg-white px-2 py-0.5 text-[#0D1F28]">
+                        <strong className="font-semibold">Theme:</strong> {activeClip.metadata.theme}
+                      </span>
+                    </div>
+
+                    <p className="mt-2 leading-relaxed text-[#0D1F28]">
+                      {activeClip.metadata.overview}
+                    </p>
+                    {activeClip.metadata.whyClippable && (
+                      <p className="mt-1 text-[11px] text-[#4E6470]">
+                        <strong className="font-medium text-[#1D3519]">Why clippable:</strong>{" "}
+                        {activeClip.metadata.whyClippable}
+                      </p>
+                    )}
+
+                    {activeClip.metadata.signals && activeClip.metadata.signals.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5">
+                        {activeClip.metadata.signals.map((sig, idx) =>
+                          typeof sig.timestampSec === "number" ? (
+                            <button
+                              key={`${sig.type}-${idx}`}
+                              type="button"
+                              onClick={() =>
+                                seekActiveClipTo(
+                                  Math.max(activeClip.startMs / 1000, sig.timestampSec! - 2)
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-full border border-[#D5E1E6] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#0D1F28] hover:bg-[#EBF4F7]"
+                            >
+                              <SignalIcon type={sig.type} />
+                              Jump to {sig.label} ({fmtClockSec(sig.timestampSec)})
+                            </button>
+                          ) : (
+                            <span
+                              key={`${sig.type}-${idx}`}
+                              className="inline-flex items-center gap-1 rounded-full border border-[#E5EAEF] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#4E6470]"
+                            >
+                              <SignalIcon type={sig.type} />
+                              {sig.label}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Inline Caption Word Editor */}
                 <div className="mt-4 w-full">

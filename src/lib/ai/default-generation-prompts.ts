@@ -145,7 +145,7 @@ export const GENERATION_PROMPT_SLOTS: GenerationPromptSlot[] = [
     label: "Auto Video Clip Selection",
     group: "Video Clips",
     defaultPrompt:
-      "Select 4 self-contained, high-impact sermon moments (15–65 seconds each when duration allows) that work well on vertical social reels without needing prior context.",
+      "Select the strongest self-contained vertical video clips (20–65 seconds each when duration allows), scaling the count proportionally to video length without overwhelming choices. Prioritize moments with audience reactions (laughter, applause), vocal energy shifts, clear standalone hooks, and provide an accurate topic, overarching theme, and concise high-level overview for every clip.",
   },
   {
     key: "pdf_design",

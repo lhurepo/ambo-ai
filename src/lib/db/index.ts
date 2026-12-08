@@ -180,6 +180,8 @@ export function ensureDbInitialized() {
       media_path TEXT,
       media_mime TEXT,
       media_file_name TEXT,
+      media_storage_mode TEXT NOT NULL DEFAULT 'copied',
+      media_size_bytes INTEGER NOT NULL DEFAULT 0,
       is_video INTEGER NOT NULL DEFAULT 0,
       duration_sec INTEGER NOT NULL DEFAULT 0,
       youtube_url TEXT,
@@ -190,6 +192,7 @@ export function ensureDbInitialized() {
       transcript_text TEXT,
       segments_json TEXT,
       face_track_json TEXT,
+      audio_signals_json TEXT,
       pdf_state_json TEXT NOT NULL DEFAULT '{}',
       workspace_state_json TEXT NOT NULL DEFAULT '{}',
       clips_unseen INTEGER NOT NULL DEFAULT 1,
@@ -214,6 +217,7 @@ export function ensureDbInitialized() {
       end_ms INTEGER NOT NULL,
       transcript_excerpt TEXT NOT NULL DEFAULT '',
       caption_settings_json TEXT NOT NULL,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
       render_status TEXT NOT NULL DEFAULT 'pending',
       rendered_path TEXT,
       render_error TEXT,
@@ -277,6 +281,10 @@ export function ensureDbInitialized() {
     "ALTER TABLE ai_settings ADD COLUMN default_pdf_design_json TEXT NOT NULL DEFAULT '{}';",
     "ALTER TABLE ai_settings ADD COLUMN theme_preference TEXT NOT NULL DEFAULT 'light';",
     "ALTER TABLE ai_settings ADD COLUMN default_speaker TEXT NOT NULL DEFAULT '';",
+    "ALTER TABLE sermons ADD COLUMN media_storage_mode TEXT NOT NULL DEFAULT 'copied';",
+    "ALTER TABLE sermons ADD COLUMN media_size_bytes INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE sermons ADD COLUMN audio_signals_json TEXT;",
+    "ALTER TABLE clips ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';",
   ]) {
     try {
       sqlite.exec(colSql);

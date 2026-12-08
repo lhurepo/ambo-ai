@@ -4,7 +4,38 @@ import path from "path";
 import { NextResponse } from "next/server";
 import { db, ensureDbInitialized } from "./db";
 import { auditLogs } from "./db/schema";
-import { getDataDir } from "./paths";
+import { getDataDir, getRuntimeHomeDir } from "./paths";
+import { isPathWithinAllowedExportRoots } from "./local-export";
+
+export const ALLOWED_MEDIA_EXTENSIONS = new Set([
+  ".mp4",
+  ".mov",
+  ".m4v",
+  ".webm",
+  ".mkv",
+  ".avi",
+  ".mxf",
+  ".mts",
+  ".m2ts",
+  ".mp3",
+  ".wav",
+  ".m4a",
+  ".mpeg",
+  ".ogg",
+  ".aac",
+  ".flac",
+]);
+
+export const ALLOWED_MANUSCRIPT_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".pdf",
+  ".docx",
+  ".doc",
+  ".pptx",
+  ".csv",
+  ".tsv",
+]);
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{3,64}$/;
@@ -87,6 +118,56 @@ export function assertSafeDataPath(targetPath: string): string {
     throw new Error("Invalid file path");
   }
   return resolved;
+}
+
+export function assertSafeMediaReadPath(targetPath: string): string {
+  const raw = (targetPath || "").trim();
+  if (!raw || raw.includes("\0")) {
+    throw new Error("Invalid media file path");
+  }
+  const home = getRuntimeHomeDir();
+  const expanded =
+    raw === "~"
+      ? home
+      : raw.startsWith("~/") || raw.startsWith("~\\")
+        ? path.join(home, raw.slice(2))
+        : raw;
+  const resolved = path.resolve(expanded);
+  if (!isPathWithinAllowedExportRoots(resolved)) {
+    throw new Error("Media file must be inside your Home folder or mounted drive (/Volumes).");
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+    throw new Error(`Unsupported media file extension: ${ext || "none"}`);
+  }
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    throw new Error("Media file not found on disk or external drive.");
+  }
+  const realResolved = fs.realpathSync(resolved);
+  if (!isPathWithinAllowedExportRoots(realResolved)) {
+    throw new Error("Media symlink target is outside allowed folders or drives.");
+  }
+  if (!fs.statSync(realResolved).isFile()) {
+    throw new Error("Media file not found on disk or external drive.");
+  }
+  return realResolved;
+}
+
+export function isLocalLoopbackRequest(req: Request): boolean {
+  const fetchSite = (req.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  if (fetchSite === "cross-site") return false;
+  const host = (req.headers.get("host") || "").trim().toLowerCase();
+  const isLoopbackHost =
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host.startsWith("localhost:") ||
+    host.startsWith("127.0.0.1:");
+  if (!isLoopbackHost) return false;
+  const origin = (req.headers.get("origin") || "").trim();
+  if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+    return false;
+  }
+  return true;
 }
 
 export function validateExternalBaseUrl(rawUrl: string, allowLocalhost = true): string {

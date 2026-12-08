@@ -36,6 +36,23 @@ Features built in:
 
 ---
 
+## Large Video & External Hard Drive Workflow
+
+- **Unlimited Video Size & Zero-Copy External Drive Linking:** Import 20+ GB high-resolution video files (`.mp4`, `.mov`, `.mkv`, `.mxf`, ProRes, 4K, etc.) directly from an external hard drive using **Select from Mac / Drive** with **Link in place** enabled—Ambo AI reads directly from your drive without copying multi-gigabyte files onto your Mac's internal SSD.
+- **Disconnect Recovery:** If an external drive is unplugged later, your transcript, notes, and clip selections remain intact with a 1-click **Re-link video file** prompt once reconnected.
+- **Resumable Chunked Browser Uploads:** Drag-and-drop or browser uploads stream in 16 MB binary chunks with automatic retry backoff, disk-space preflight checks, live MB/s and ETA readouts, and clean cancellation.
+- **Fast High-Res Processing:** Uses sparse seek-based speaker tracking (with an FFmpeg keyframe-pipe fallback) and automatically builds a lightweight 540p preview proxy only when a camera codec isn't natively browser-playable, while live FFmpeg and worker progress keeps the UI responsive without hangs.
+
+---
+
+## Multimodal Video Clipping & Clip Overview Studio
+
+- **Duration-Scaled Clip Counts:** Automatically scales selected clips proportionally to video duration (1 clip under 60s up to 10 clips for multi-hour recordings) so longer talks produce more usable clips without overwhelming choices.
+- **Audience Reaction & Audio Signal Detection:** Analyzes the full audio track with Google YAMNet (ONNX) and a pure-NumPy offline DSP fallback to detect audience laughter, applause, cheering, dramatic pauses, vocal energy peaks, and non-speech music sections—anchoring clips around setup-to-payoff reactions and filtering out worship music or housekeeping announcements.
+- **Rich Clip Overview & Timeline Map:** Every clip displays an interactive full-video clip & reaction map, position indicator (`Beginning`, `Early`, `Middle`, `Late`, `Ending` + `%`), **Topic**, **Theme**, **Overview**, **Why clippable** rationale, and clickable reaction badges to jump directly to detected laughter or applause moments.
+
+---
+
 ## Easy 1-Click Updates (GitHub Releases)
 
 - **Inside the app:** Click **Update app** in the bottom-left sidebar (a **New** badge appears automatically whenever a GitHub Release is published), then click **Update & restart now**.

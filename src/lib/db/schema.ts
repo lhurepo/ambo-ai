@@ -52,6 +52,8 @@ export const sermons = sqliteTable("sermons", {
   mediaPath: text("media_path"),
   mediaMime: text("media_mime"),
   mediaFileName: text("media_file_name"),
+  mediaStorageMode: text("media_storage_mode").notNull().default("copied"),
+  mediaSizeBytes: integer("media_size_bytes").notNull().default(0),
   isVideo: integer("is_video").notNull().default(0),
   durationSec: integer("duration_sec").notNull().default(0),
   youtubeUrl: text("youtube_url"),
@@ -62,6 +64,7 @@ export const sermons = sqliteTable("sermons", {
   transcriptText: text("transcript_text"),
   segmentsJson: text("segments_json"), // JSON array of TranscriptSegment
   faceTrackJson: text("face_track_json"), // JSON { width, height, points: [{t, centerX, centerY, detected}] }
+  audioSignalsJson: text("audio_signals_json"), // JSON AudioSignalsData
   pdfStateJson: text("pdf_state_json").notNull().default("{}"),
   workspaceStateJson: text("workspace_state_json").notNull().default("{}"),
   clipsUnseen: integer("clips_unseen").notNull().default(1),
@@ -86,6 +89,7 @@ export const clips = sqliteTable("clips", {
   endMs: integer("end_ms").notNull(),
   transcriptExcerpt: text("transcript_excerpt").notNull().default(""),
   captionSettingsJson: text("caption_settings_json").notNull(),
+  metadataJson: text("metadata_json").notNull().default("{}"),
   renderStatus: text("render_status").notNull().default("pending"), // pending | rendering | completed | error
   renderedPath: text("rendered_path"),
   renderError: text("render_error"),

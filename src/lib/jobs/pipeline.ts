@@ -26,8 +26,8 @@ import {
   getUploadsDir,
   resolveStoredDataFilePath,
 } from "../paths";
-import { decryptSecret, assertSafeDataPath } from "../security";
-import type { CaptionSettings, LlmProvider, TranscriptSegment } from "../types";
+import { decryptSecret, assertSafeDataPath, assertSafeMediaReadPath } from "../security";
+import type { AudioSignalsData, CaptionSettings, LlmProvider, TranscriptSegment } from "../types";
 import { DEFAULT_CAPTION_SETTINGS } from "../types";
 
 const globalForBus = globalThis as unknown as {
@@ -298,6 +298,7 @@ function updateSermonProgress(
     transcriptText: string | null;
     segmentsJson: string | null;
     faceTrackJson: string | null;
+    audioSignalsJson: string | null;
     manuscriptText: string | null;
     topic: string;
     title: string;
@@ -322,10 +323,55 @@ function updateSermonProgress(
   });
 }
 
+function formatUserFriendlyPipelineError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || "Unknown processing error");
+  console.error("[Pipeline] Sermon processing failure:", raw);
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("external drive") ||
+    lower.includes("linked media file is unavailable") ||
+    lower.includes("enoent") ||
+    lower.includes("no such file or directory")
+  ) {
+    return "Media file could not be read. If it is on an external drive, reconnect the drive or re-link the file and click Retry processing.";
+  }
+  if (lower.includes("eio") || lower.includes("input/output error")) {
+    return "Disk or external drive read error (I/O). Check the drive connection and click Retry processing.";
+  }
+  if (lower.includes("enospc") || lower.includes("no space left on device")) {
+    return "Not enough free disk space to complete processing. Free up space or move Ambo AI storage in Settings.";
+  }
+  if (lower.includes("timed out") || lower.includes("stalled")) {
+    return "Processing timed out waiting on media data. Make sure your drive stays connected and awake, then click Retry processing.";
+  }
+  if (
+    lower.includes("invalid data found") ||
+    lower.includes("moov atom not found") ||
+    lower.includes("could not find codec")
+  ) {
+    return "This video or audio file appears incomplete or uses an unreadable container/codec.";
+  }
+  const clean = raw.replace(/\s+/g, " ").trim();
+  return clean.length > 240 ? `${clean.slice(0, 237)}...` : clean || "Processing failed.";
+}
+
+function killChildSafely(child: ReturnType<typeof spawn>) {
+  try {
+    child.kill("SIGTERM");
+  } catch {}
+  const forceTimer = setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+  }, 3000);
+  forceTimer.unref?.();
+}
+
 function runCommand(
   cmd: string,
   args: string[],
-  customEnv?: NodeJS.ProcessEnv
+  customEnv?: NodeJS.ProcessEnv,
+  timeoutMs?: number
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
@@ -334,32 +380,86 @@ function runCommand(
     });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const timer =
+      timeoutMs && timeoutMs > 0
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            killChildSafely(child);
+            reject(new Error(`${path.basename(cmd)} timed out after ${Math.round(timeoutMs / 1000)}s`));
+          }, timeoutMs)
+        : null;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+    };
+
     child.stdout.on("data", (d) => (stdout += d.toString()));
     child.stderr.on("data", (d) => (stderr += d.toString()));
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (code === 0) resolve({ stdout, stderr });
       else reject(new Error(`${cmd} exited ${code}: ${stderr.slice(-500)}`));
     });
-    child.on("error", reject);
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
   });
 }
 
-async function probeMedia(mediaPath: string): Promise<{ durationSec: number; isVideo: boolean }> {
+interface MediaProbeResult {
+  durationSec: number;
+  isVideo: boolean;
+  vcodec: string;
+  pixFmt: string;
+  width: number;
+  height: number;
+  needsBrowserProxy: boolean;
+}
+
+const BROWSER_SAFE_VCODECS = new Set(["h264", "vp8", "vp9", "av1"]);
+const PROXY_CONTAINER_EXTS = new Set([".mkv", ".avi", ".mxf", ".mts", ".m2ts"]);
+
+async function probeMedia(mediaPath: string): Promise<MediaProbeResult> {
+  const ext = path.extname(mediaPath).toLowerCase();
   try {
-    const { stdout } = await runCommand(resolveFfprobeBin(), [
-      "-v",
-      "error",
-      "-show_entries",
-      "format=duration:stream=codec_type",
-      "-of",
-      "json",
-      mediaPath,
-    ]);
+    const { stdout } = await runCommand(
+      resolveFfprobeBin(),
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,codec_name,pix_fmt,width,height",
+        "-of",
+        "json",
+        mediaPath,
+      ],
+      undefined,
+      30_000
+    );
     const parsed = JSON.parse(stdout);
     const durationSec = Math.round(Number(parsed?.format?.duration || 0));
     const streams = Array.isArray(parsed?.streams) ? parsed.streams : [];
-    const isVideo = streams.some((s: { codec_type?: string }) => s.codec_type === "video");
-    return { durationSec, isVideo };
+    const videoStream = streams.find((s: { codec_type?: string }) => s.codec_type === "video") as
+      | { codec_name?: string; pix_fmt?: string; width?: number; height?: number }
+      | undefined;
+    const isVideo = Boolean(videoStream);
+    const vcodec = (videoStream?.codec_name || "").toLowerCase();
+    const pixFmt = (videoStream?.pix_fmt || "").toLowerCase();
+    const width = Number(videoStream?.width || 0);
+    const height = Number(videoStream?.height || 0);
+    const needsBrowserProxy =
+      isVideo &&
+      (!BROWSER_SAFE_VCODECS.has(vcodec) ||
+        /10le|10be|12le|12be|422|444/i.test(pixFmt) ||
+        PROXY_CONTAINER_EXTS.has(ext));
+    return { durationSec, isVideo, vcodec, pixFmt, width, height, needsBrowserProxy };
   } catch {
     // Fallback to ffmpeg -i when ffprobe cannot run (e.g. Apple Silicon without Rosetta 2)
     const probe = spawnSync(resolveFfmpegBin(), ["-hide_banner", "-i", mediaPath], {
@@ -379,7 +479,71 @@ async function probeMedia(mediaPath: string): Promise<{ durationSec: number; isV
     if (!durMatch && probe.error) {
       throw probe.error;
     }
-    return { durationSec, isVideo };
+    return {
+      durationSec,
+      isVideo,
+      vcodec: "",
+      pixFmt: "",
+      width: 0,
+      height: 0,
+      needsBrowserProxy: isVideo && PROXY_CONTAINER_EXTS.has(ext),
+    };
+  }
+}
+
+async function generatePreviewProxy(
+  mediaPath: string,
+  proxyOutPath: string,
+  durationSec: number,
+  onProgress?: (pct: number) => void
+): Promise<void> {
+  const tmpProxy = `${proxyOutPath}.tmp.mp4`;
+  const vf = "scale='min(960,iw)':-2:flags=fast_bilinear,format=yuv420p";
+
+  const attemptEncode = async (videoCodecArgs: string[]) => {
+    await runFfmpegWithProgress(
+      [
+        "-y",
+        "-i",
+        mediaPath,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        vf,
+        ...videoCodecArgs,
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "-b:a",
+        "96k",
+        "-movflags",
+        "+faststart",
+        tmpProxy,
+      ],
+      durationSec,
+      (pct) => onProgress?.(pct)
+    );
+  };
+
+  try {
+    if (process.platform === "darwin") {
+      try {
+        await attemptEncode(["-c:v", "h264_videotoolbox", "-b:v", "900k"]);
+      } catch {
+        await attemptEncode(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28"]);
+      }
+    } else {
+      await attemptEncode(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28"]);
+    }
+    fs.renameSync(tmpProxy, proxyOutPath);
+  } catch (err) {
+    fs.rmSync(tmpProxy, { force: true });
+    throw err;
   }
 }
 
@@ -397,7 +561,146 @@ export async function extractDocumentText(filePath: string): Promise<string> {
   return data.text || "";
 }
 
-function runWhisper(
+function runFfmpegWithProgress(
+  args: string[],
+  durationSec: number,
+  onProgress: (pct: number) => void,
+  inactivityTimeoutMs = 10 * 60 * 1000
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const ffmpegBin = resolveFfmpegBin();
+    const child = spawn(
+      ffmpegBin,
+      ["-progress", "pipe:1", "-nostats", ...args],
+      { env: buildWorkerEnv(), stdio: ["ignore", "pipe", "pipe"] }
+    );
+    let errBuf = "";
+    let lineBuf = "";
+    let lastPct = -1;
+    let settled = false;
+    let watchdog: ReturnType<typeof setTimeout> | null = null;
+
+    const resetWatchdog = () => {
+      if (watchdog) clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        killChildSafely(child);
+        reject(new Error("FFmpeg stalled without output (timed out)."));
+      }, inactivityTimeoutMs);
+    };
+    resetWatchdog();
+
+    const cleanup = () => {
+      if (watchdog) clearTimeout(watchdog);
+    };
+
+    child.stdout.on("data", (chunk) => {
+      resetWatchdog();
+      lineBuf += chunk.toString();
+      const lines = lineBuf.split(/\r?\n/);
+      lineBuf = lines.pop() || "";
+      for (const line of lines) {
+        const m = line.match(/^(?:out_time_us|out_time_ms)=(\d+)$/);
+        if (m && durationSec > 0) {
+          const sec = Number(m[1]) / 1_000_000;
+          const pct = Math.max(1, Math.min(99, Math.round((sec / durationSec) * 100)));
+          if (pct > lastPct) {
+            lastPct = pct;
+            onProgress(pct);
+          }
+        }
+      }
+    });
+    child.stderr.on("data", (d) => {
+      resetWatchdog();
+      errBuf += d.toString();
+      if (errBuf.length > 4000) errBuf = errBuf.slice(-2000);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited ${code}: ${errBuf.slice(-500)}`));
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+  });
+}
+
+function runJsonProgressCommand(
+  cmd: string,
+  args: string[],
+  onProgress: (pct: number, msg: string) => void,
+  errorLabel: string,
+  defaultProgressMsg: string,
+  inactivityTimeoutMs = 10 * 60 * 1000
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { env: buildWorkerEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    let errBuf = "";
+    let lineBuf = "";
+    let settled = false;
+    let watchdog: ReturnType<typeof setTimeout> | null = null;
+
+    const resetWatchdog = () => {
+      if (watchdog) clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        killChildSafely(child);
+        reject(new Error(`${errorLabel} timed out (no progress for ${Math.round(inactivityTimeoutMs / 60000)}m)`));
+      }, inactivityTimeoutMs);
+    };
+    resetWatchdog();
+
+    const cleanup = () => {
+      if (watchdog) clearTimeout(watchdog);
+    };
+
+    child.stdout.on("data", (chunk) => {
+      resetWatchdog();
+      lineBuf += chunk.toString();
+      const lines = lineBuf.split("\n");
+      lineBuf = lines.pop() || "";
+      for (const line of lines) {
+        try {
+          const msg = JSON.parse(line);
+          if (msg.type === "progress") {
+            onProgress(Number(msg.percent || 10), msg.message || defaultProgressMsg);
+          }
+        } catch {}
+      }
+    });
+    child.stderr.on("data", (d) => {
+      resetWatchdog();
+      errBuf += d.toString();
+      if (errBuf.length > 4000) errBuf = errBuf.slice(-2000);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (code !== 0) {
+        return reject(new Error(`${errorLabel} (${code}): ${errBuf.slice(-400)}`));
+      }
+      resolve();
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+  });
+}
+
+async function runWhisper(
   pyBin: string,
   inputPath: string,
   modelSize: string,
@@ -406,54 +709,54 @@ function runWhisper(
   onProgress: (pct: number, msg: string) => void
 ): Promise<{ text: string; duration: number; segments: TranscriptSegment[] }> {
   const transcribeScript = path.join(getPythonWorkerScriptsDir(), "transcribe.py");
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      pyBin,
-      [
-        transcribeScript,
-        "--input",
-        inputPath,
-        "--model",
-        modelSize || "base",
-        "--language",
-        language || "auto",
-        "--output",
-        outJson,
-      ],
-      { env: buildWorkerEnv(), stdio: ["ignore", "pipe", "pipe"] }
-    );
+  await runJsonProgressCommand(
+    pyBin,
+    [
+      transcribeScript,
+      "--input",
+      inputPath,
+      "--model",
+      modelSize || "base",
+      "--language",
+      language || "auto",
+      "--output",
+      outJson,
+    ],
+    onProgress,
+    "faster-whisper failed",
+    "Transcribing..."
+  );
+  return JSON.parse(fs.readFileSync(outJson, "utf8"));
+}
 
-    let errBuf = "";
-    let lineBuf = "";
-    child.stdout.on("data", (chunk) => {
-      lineBuf += chunk.toString();
-      const lines = lineBuf.split("\n");
-      lineBuf = lines.pop() || "";
-      for (const line of lines) {
-        try {
-          const msg = JSON.parse(line);
-          if (msg.type === "progress") {
-            onProgress(Number(msg.percent || 10), msg.message || "Transcribing...");
-          }
-        } catch {
-          // ignore non-json stdout
-        }
-      }
-    });
-    child.stderr.on("data", (d) => (errBuf += d.toString()));
-    child.on("close", (code) => {
-      if (code !== 0) {
-        return reject(new Error(`faster-whisper failed (${code}): ${errBuf.slice(-400)}`));
-      }
-      try {
-        const result = JSON.parse(fs.readFileSync(outJson, "utf8"));
-        resolve(result);
-      } catch (e) {
-        reject(e);
-      }
-    });
-    child.on("error", reject);
-  });
+async function runAudioAnalysis(
+  pyBin: string,
+  wavPath: string,
+  transcriptJsonPath: string,
+  outJson: string,
+  waveformOut: string,
+  onProgress: (pct: number, msg: string) => void
+): Promise<AudioSignalsData | null> {
+  const analyzeScript = path.join(getPythonWorkerScriptsDir(), "analyze_audio.py");
+  await runJsonProgressCommand(
+    pyBin,
+    [
+      analyzeScript,
+      "--wav",
+      wavPath,
+      "--transcript-json",
+      transcriptJsonPath,
+      "--output",
+      outJson,
+      "--waveform-out",
+      waveformOut,
+    ],
+    onProgress,
+    "audio analysis failed",
+    "Analyzing audience reactions..."
+  );
+  if (!fs.existsSync(outJson)) return null;
+  return JSON.parse(fs.readFileSync(outJson, "utf8")) as AudioSignalsData;
 }
 
 function getUserLlmConfig(userId: string): {
@@ -643,10 +946,25 @@ export function startSermonPipeline(sermonId: string) {
 
       // 2. Process media if mediaPath exists and transcript not yet saved
       const activeMediaPath = resolveStoredDataFilePath(sermon.mediaPath);
+      if (sermon.mediaPath && !sermon.youtubeUrl && (!activeMediaPath || !fs.existsSync(activeMediaPath))) {
+        throw new Error(
+          sermon.mediaStorageMode === "linked"
+            ? "Linked media file is unavailable. Reconnect your external hard drive and click Retry processing."
+            : "Source media file not found on disk."
+        );
+      }
+
+      let audioSignals: AudioSignalsData | null = null;
+      if (sermon.audioSignalsJson) {
+        try {
+          audioSignals = JSON.parse(sermon.audioSignalsJson) as AudioSignalsData;
+        } catch {}
+      }
+
       if (activeMediaPath && fs.existsSync(activeMediaPath) && (!transcriptText || segments.length === 0)) {
         updateSermonProgress(sermonId, {
           status: "transcribing",
-          progress: 15,
+          progress: 14,
           progressMessage: "Analyzing media stream & extracting audio...",
         });
 
@@ -658,42 +976,78 @@ export function startSermonPipeline(sermonId: string) {
         let thumbPath: string | null = resolveStoredDataFilePath(sermon.thumbnailPath);
         if (probe.isVideo && (!thumbPath || !fs.existsSync(thumbPath))) {
           thumbPath = path.join(workDir, "thumb.jpg");
-          await runCommand(ffmpegBin, [
-            "-y",
-            "-ss",
-            String(Math.min(3, Math.max(0, Math.floor(durationSec / 4)))),
-            "-i",
-            activeMediaPath,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "3",
-            thumbPath,
-          ]).catch(() => {
+          await runCommand(
+            ffmpegBin,
+            [
+              "-y",
+              "-ss",
+              String(Math.min(3, Math.max(0, Math.floor(durationSec / 4)))),
+              "-i",
+              activeMediaPath,
+              "-frames:v",
+              "1",
+              "-q:v",
+              "3",
+              thumbPath,
+            ],
+            undefined,
+            30_000
+          ).catch(() => {
             thumbPath = null;
           });
         }
 
-        // Convert audio to clean 16kHz mono wav for fast, accurate faster-whisper processing
+        // Convert audio to clean 16kHz mono wav for fast, accurate faster-whisper & reaction analysis
         const wavPath = path.join(workDir, "audio16k.wav");
-        await runCommand(ffmpegBin, [
-          "-y",
-          "-i",
-          activeMediaPath,
-          "-vn",
-          "-ac",
-          "1",
-          "-ar",
-          "16000",
-          "-c:a",
-          "pcm_s16le",
-          wavPath,
-        ]);
+        await runFfmpegWithProgress(
+          [
+            "-y",
+            "-i",
+            activeMediaPath,
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            wavPath,
+          ],
+          durationSec,
+          (pct) => {
+            updateSermonProgress(sermonId, {
+              status: "transcribing",
+              progress: 14 + Math.round((pct / 100) * 4),
+              progressMessage: `Extracting audio track (${pct}%)...`,
+            });
+          }
+        );
+
+        // Generate browser-compatible preview proxy if camera codec isn't natively streamable (e.g. ProRes/10-bit/MKV)
+        const proxyPath = path.join(workDir, "preview_proxy.mp4");
+        if (probe.isVideo && probe.needsBrowserProxy && !fs.existsSync(proxyPath)) {
+          updateSermonProgress(sermonId, {
+            status: "transcribing",
+            progress: 18,
+            progressMessage: "Building smooth preview proxy for high-res video...",
+          });
+          await generatePreviewProxy(activeMediaPath, proxyPath, durationSec, (pct) => {
+            updateSermonProgress(sermonId, {
+              status: "transcribing",
+              progress: 18 + Math.round((pct / 100) * 3),
+              progressMessage: `Building smooth preview proxy (${pct}%)...`,
+            });
+          }).catch((err) => {
+            console.warn("[Pipeline] Preview proxy skipped:", err);
+          });
+        }
 
         const whisperPy = await ensurePythonWorkerEnv("faster_whisper", (msg) => {
           updateSermonProgress(sermonId, {
             status: "transcribing",
-            progress: 20,
+            progress: 21,
             progressMessage: msg,
           });
         });
@@ -722,25 +1076,65 @@ export function startSermonPipeline(sermonId: string) {
           durationSec = Math.round(wRes.duration);
         }
 
-        // Facial tracking for video files
+        // Multimodal acoustic analysis: audience laughter, applause, music, dramatic pauses, energy, waveform
+        const signalsOut = path.join(workDir, "audio_signals.json");
+        const waveformOut = path.join(workDir, "waveform.json");
+        updateSermonProgress(sermonId, {
+          status: "transcribing",
+          progress: 66,
+          progressMessage: "Detecting audience reactions & vocal energy...",
+        });
+        audioSignals = await runAudioAnalysis(
+          whisperPy,
+          wavPath,
+          whisperOut,
+          signalsOut,
+          waveformOut,
+          (pct, msg) => {
+            const mappedPct = 66 + Math.round((pct / 100) * 4);
+            updateSermonProgress(sermonId, {
+              status: "transcribing",
+              progress: mappedPct,
+              progressMessage: msg,
+            });
+          }
+        ).catch((err) => {
+          console.warn("[Pipeline] Audio signal analysis skipped:", err);
+          return null;
+        });
+
+        // Fast seek-based facial tracking for video files
         let faceTrackJson = sermon.faceTrackJson;
         if (probe.isVideo) {
           updateSermonProgress(sermonId, {
             status: "transcribing",
-            progress: 68,
+            progress: 70,
             progressMessage: "Tracking speaker framing for 9:16 clips...",
           });
           const trackOut = path.join(workDir, "face_track.json");
           const renderScript = path.join(getPythonWorkerScriptsDir(), "render_clip.py");
-          await runCommand(whisperPy, [
-            renderScript,
-            "--mode",
-            "track",
-            "--input",
-            activeMediaPath,
-            "--output",
-            trackOut,
-          ]).catch(() => {});
+          await runJsonProgressCommand(
+            whisperPy,
+            [
+              renderScript,
+              "--mode",
+              "track",
+              "--input",
+              activeMediaPath,
+              "--output",
+              trackOut,
+            ],
+            (pct, msg) => {
+              const mappedPct = 70 + Math.round((pct / 100) * 5);
+              updateSermonProgress(sermonId, {
+                status: "transcribing",
+                progress: mappedPct,
+                progressMessage: msg,
+              });
+            },
+            "face tracking failed",
+            "Tracking speaker framing..."
+          ).catch(() => {});
           if (fs.existsSync(trackOut)) {
             faceTrackJson = fs.readFileSync(trackOut, "utf8");
           }
@@ -750,6 +1144,7 @@ export function startSermonPipeline(sermonId: string) {
           transcriptText,
           segmentsJson: JSON.stringify(segments),
           faceTrackJson,
+          audioSignalsJson: audioSignals ? JSON.stringify(audioSignals) : null,
           durationSec,
         });
       }
@@ -758,8 +1153,8 @@ export function startSermonPipeline(sermonId: string) {
       const sourceText = [transcriptText, manuscriptText].filter(Boolean).join("\n\n---\n\n");
       updateSermonProgress(sermonId, {
         status: "generating",
-        progress: 75,
-        progressMessage: "Generating study guides, devotionals, posts & coaching...",
+        progress: 76,
+        progressMessage: "Generating study guides, devotionals, posts & smart clips...",
       });
 
       const generated = await generateAllSermonResources({
@@ -769,6 +1164,7 @@ export function startSermonPipeline(sermonId: string) {
         durationSec,
         config: llm,
         userPrompts,
+        audioSignals,
       });
 
       const now = Date.now();
@@ -820,6 +1216,7 @@ export function startSermonPipeline(sermonId: string) {
                 endMs: c.endMs,
                 transcriptExcerpt: c.transcriptExcerpt,
                 captionSettingsJson: JSON.stringify(captionDefaults),
+                metadataJson: JSON.stringify(c.metadata || {}),
                 renderStatus: "pending",
                 createdAt: now,
                 updatedAt: now,
@@ -837,8 +1234,7 @@ export function startSermonPipeline(sermonId: string) {
         errorMessage: null,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("[Pipeline] Sermon error:", sermonId, msg);
+      const msg = formatUserFriendlyPipelineError(err);
       updateSermonProgress(sermonId, {
         status: "error",
         progress: 0,
@@ -859,8 +1255,13 @@ export async function renderClipMp4(clipId: string): Promise<string> {
   const sermon = db.select().from(sermons).where(eq(sermons.id, clip.sermonId)).get();
   const resolvedMedia = resolveStoredDataFilePath(sermon?.mediaPath);
   if (!sermon || !resolvedMedia || !fs.existsSync(resolvedMedia)) {
-    throw new Error("Source media file not found for this sermon");
+    throw new Error(
+      sermon?.mediaStorageMode === "linked"
+        ? "External media file is offline. Reconnect your external drive and try again."
+        : "Source media file not found for this sermon"
+    );
   }
+  const safeMediaPath = assertSafeMediaReadPath(resolvedMedia);
 
   db.update(clips)
     .set({ renderStatus: "rendering", renderError: null, updatedAt: Date.now() })
@@ -888,7 +1289,7 @@ export async function renderClipMp4(clipId: string): Promise<string> {
       "--mode",
       "render",
       "--input",
-      resolvedMedia,
+      safeMediaPath,
       "--output",
       outFile,
       "--start-ms",
@@ -940,8 +1341,13 @@ export async function renderClipThumbnailJpg(clipId: string): Promise<string> {
   const sermon = db.select().from(sermons).where(eq(sermons.id, clip.sermonId)).get();
   const resolvedMedia = resolveStoredDataFilePath(sermon?.mediaPath);
   if (!sermon || !resolvedMedia || !fs.existsSync(resolvedMedia)) {
-    throw new Error("Source media file not found for this sermon");
+    throw new Error(
+      sermon?.mediaStorageMode === "linked"
+        ? "External media file is offline. Reconnect your external drive and try again."
+        : "Source media file not found for this sermon"
+    );
   }
+  const safeMediaPath = assertSafeMediaReadPath(resolvedMedia);
 
   const renderDir = assertSafeDataPath(getRendersDir(sermon.id));
   fs.mkdirSync(renderDir, { recursive: true });
@@ -962,7 +1368,7 @@ export async function renderClipThumbnailJpg(clipId: string): Promise<string> {
     "--mode",
     "thumbnail",
     "--input",
-    resolvedMedia,
+    safeMediaPath,
     "--output",
     outFile,
     "--start-ms",
@@ -988,7 +1394,7 @@ export async function renderClipThumbnailJpg(clipId: string): Promise<string> {
 
 export async function ensureSermonMp3(sermonId: string, mediaPath: string): Promise<string> {
   const resolvedMedia = resolveStoredDataFilePath(mediaPath) || mediaPath;
-  const safeMediaPath = assertSafeDataPath(resolvedMedia);
+  const safeMediaPath = assertSafeMediaReadPath(resolvedMedia);
   const workDir = assertSafeDataPath(getUploadsDir(sermonId));
   fs.mkdirSync(workDir, { recursive: true });
   const mp3Path = assertSafeDataPath(path.join(workDir, "sermon_spotify_192k.mp3"));

@@ -430,6 +430,62 @@ export interface SermonPdfState {
   customInstruction?: string;
 }
 
+export type MediaStorageMode = "linked" | "copied";
+
+export type VideoPositionSection = "Beginning" | "Early" | "Middle" | "Late" | "Ending";
+
+export type ClipSignalType =
+  | "laughter"
+  | "applause"
+  | "cheering"
+  | "high_energy"
+  | "dramatic_pause"
+  | "strong_hook";
+
+export type ClipCategory =
+  | "Application"
+  | "Inspirational"
+  | "Pastoral"
+  | "Teaching"
+  | "Humor & Story"
+  | "userCreated";
+
+export interface ClipSignalBadge {
+  type: ClipSignalType;
+  label: string;
+  confidence?: number;
+  timestampSec?: number;
+}
+
+export interface ClipMetadata {
+  overview: string;
+  topic: string;
+  theme: string;
+  whyClippable?: string;
+  positionSection: VideoPositionSection;
+  positionPercent: number;
+  score?: number;
+  signals?: ClipSignalBadge[];
+}
+
+export interface AudioEvent {
+  type: "laughter" | "applause" | "cheering";
+  startSec: number;
+  endSec: number;
+  peakSec: number;
+  confidence: number;
+  source: "yamnet" | "dsp";
+}
+
+export interface AudioSignalsData {
+  detectorMode: "yamnet+dsp" | "dsp_fallback";
+  durationSec: number;
+  events: AudioEvent[];
+  musicSegments: Array<{ startSec: number; endSec: number }>;
+  dramaticPauses: Array<{ startSec: number; endSec: number; durationSec: number }>;
+  energyProfile: Array<{ t: number; rms: number; energyZ: number }>;
+}
+
 export interface SermonWorkspaceState {
   topTab?: string;
   sermonSubTab?: string;

@@ -16,6 +16,12 @@ export interface AmboDesktopApi {
   getAppVersion: () => Promise<string>;
   getPathForFile: (file: File) => string | null;
   pickFolder: (title?: string) => Promise<{ cancelled: boolean; path?: string }>;
+  pickMediaFile: (title?: string) => Promise<{
+    cancelled: boolean;
+    path?: string;
+    fileName?: string;
+    sizeBytes?: number;
+  }>;
   revealInFolder: (targetPath: string) => Promise<boolean>;
   openDataFolder: () => Promise<boolean>;
   checkForUpdates: () => Promise<DesktopUpdateStatusEvent>;

@@ -1,4 +1,5 @@
-import type { TranscriptSegment } from "../types";
+import type { AudioSignalsData, ClipCategory, ClipMetadata, TranscriptSegment } from "../types";
+import { selectMultimodalClips } from "./clip-scoring";
 
 const STOPWORDS = new Set([
   "the", "and", "that", "have", "for", "not", "with", "you", "this", "but", "his", "from",
@@ -84,110 +85,36 @@ export function inferTopic(text: string): string {
 
 export interface GeneratedClipCandidate {
   title: string;
-  category: "Application" | "Inspirational" | "Pastoral" | "Teaching";
+  category: Exclude<ClipCategory, "userCreated">;
   startMs: number;
   endMs: number;
   transcriptExcerpt: string;
+  metadata?: ClipMetadata;
 }
 
 export function selectOfflineClips(
   segments: TranscriptSegment[],
   transcriptText: string,
-  count = 4,
-  excludeRanges: Array<{ startMs: number; endMs: number }> = []
+  count?: number,
+  excludeRanges: Array<{ startMs: number; endMs: number }> = [],
+  durationSec = 0,
+  audioSignals?: AudioSignalsData | null
 ): GeneratedClipCandidate[] {
-  if (!segments || segments.length === 0) return [];
-
-  const totalStart = segments[0].start;
-  const totalEnd = segments[segments.length - 1].end;
-  const totalDur = Math.max(1, totalEnd - totalStart);
-
-  // Build candidate windows of 18-55 seconds aligned on segment boundaries
-  const candidates: Array<GeneratedClipCandidate & { score: number }> = [];
-  const categories: Array<GeneratedClipCandidate["category"]> = [
-    "Inspirational",
-    "Teaching",
-    "Pastoral",
-    "Application",
-  ];
-
-  const targetWindow = totalDur < 50 ? Math.max(8, totalDur * 0.45) : 34;
-
-  for (let i = 0; i < segments.length; i++) {
-    const startSec = segments[i].start;
-    let j = i;
-    while (j + 1 < segments.length && segments[j].end - startSec < targetWindow) {
-      j++;
-    }
-    const endSec = segments[j].end;
-    const dur = endSec - startSec;
-    if (dur < 5 && totalDur > 12) continue;
-
-    const startMs = Math.round(startSec * 1000);
-    const endMs = Math.round(endSec * 1000);
-
-    const overlaps = excludeRanges.some(
-      (r) => Math.max(r.startMs, startMs) < Math.min(r.endMs, endMs) - 3000
-    );
-    if (overlaps) continue;
-
-    const excerpt = segments
-      .slice(i, j + 1)
-      .map((s) => s.text)
-      .join(" ")
-      .trim();
-
-    let score = excerpt.length * 0.02;
-    if (/jesus|god|grace|peace|hope|scripture|matthew|romans|psalm|love|faith/i.test(excerpt)) score += 6;
-    if (/practical|this week|today|remember|notice|step/i.test(excerpt)) score += 4;
-    if (/!|\?/.test(excerpt)) score += 2;
-
-    let category: GeneratedClipCandidate["category"] = categories[candidates.length % categories.length];
-    if (/step|week|minute|practice|action|apply/i.test(excerpt)) category = "Application";
-    else if (/matthew|romans|scripture|verse|bible|means/i.test(excerpt)) category = "Teaching";
-    else if (/weary|burden|rest|comfort|heart|grace|season/i.test(excerpt)) category = "Pastoral";
-    else category = "Inspirational";
-
-    const firstSentence = splitSentences(excerpt)[0] || excerpt;
-    const words = firstSentence.replace(/[^\w\s']/g, "").split(/\s+/).filter(Boolean).slice(0, 6);
-    const title = words.length >= 3 ? words.join(" ") : `Key Moment (${formatTimestamp(startSec)})`;
-
-    candidates.push({ title, category, startMs, endMs, transcriptExcerpt: excerpt, score });
-  }
-
-  if (candidates.length === 0 && segments.length > 0) {
-    const first = segments[0];
-    const last = segments[segments.length - 1];
-    return [
-      {
-        title: "Opening Message Highlight",
-        category: "Inspirational",
-        startMs: Math.round(first.start * 1000),
-        endMs: Math.round(last.end * 1000),
-        transcriptExcerpt: transcriptText.slice(0, 320),
-      },
-    ];
-  }
-
-  // Greedily pick top non-overlapping candidates
-  candidates.sort((a, b) => b.score - a.score);
-  const chosen: GeneratedClipCandidate[] = [];
-  for (const cand of candidates) {
-    if (chosen.length >= count) break;
-    const overlapsChosen = chosen.some(
-      (c) => Math.max(c.startMs, cand.startMs) < Math.min(c.endMs, cand.endMs) - 3000
-    );
-    if (!overlapsChosen) {
-      chosen.push({
-        title: cand.title,
-        category: cand.category,
-        startMs: cand.startMs,
-        endMs: cand.endMs,
-        transcriptExcerpt: cand.transcriptExcerpt,
-      });
-    }
-  }
-  return chosen.sort((a, b) => a.startMs - b.startMs);
+  return selectMultimodalClips({
+    segments,
+    transcriptText,
+    durationSec,
+    audioSignals,
+    count,
+    excludeRanges,
+  }).map((c) => ({
+    title: c.title,
+    category: c.category,
+    startMs: c.startMs,
+    endMs: c.endMs,
+    transcriptExcerpt: c.transcriptExcerpt,
+    metadata: c.metadata,
+  }));
 }
 
 export function generateOfflineBundle(params: {
@@ -195,12 +122,13 @@ export function generateOfflineBundle(params: {
   text: string;
   segments: TranscriptSegment[];
   durationSec: number;
+  audioSignals?: AudioSignalsData | null;
 }): {
   topic: string;
   assets: Record<string, string>;
   clips: GeneratedClipCandidate[];
 } {
-  const { title, text, segments, durationSec } = params;
+  const { title, text, segments, durationSec, audioSignals = null } = params;
   const cleanText = text.trim() || title;
   const sentences = splitSentences(cleanText);
   const scriptures = extractScriptures(cleanText);
@@ -264,7 +192,7 @@ export function generateOfflineBundle(params: {
   return {
     topic,
     assets,
-    clips: selectOfflineClips(segments, cleanText, 4),
+    clips: selectOfflineClips(segments, cleanText, undefined, [], durationSec, audioSignals),
   };
 }
 

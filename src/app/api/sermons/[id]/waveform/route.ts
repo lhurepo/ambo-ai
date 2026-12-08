@@ -8,7 +8,12 @@ import { sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
 import { resolveFfmpegBin, withLocalBinPath } from "@/lib/env-path";
 import { getUploadsDir, resolveStoredDataFilePath } from "@/lib/paths";
-import { assertSafeDataPath, isValidUuid, safeErrorResponse } from "@/lib/security";
+import {
+  assertSafeDataPath,
+  assertSafeMediaReadPath,
+  isValidUuid,
+  safeErrorResponse,
+} from "@/lib/security";
 
 const BUCKETS = 220;
 
@@ -71,12 +76,6 @@ export async function GET(
       .get();
     if (!sermon) return NextResponse.json({ error: "Sermon not found" }, { status: 404 });
 
-    const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
-    if (!resolvedMedia || !fs.existsSync(resolvedMedia)) {
-      return NextResponse.json({ peaks: [], durationSec: sermon.durationSec || 0 });
-    }
-
-    const safeMediaPath = assertSafeDataPath(resolvedMedia);
     const cachePath = assertSafeDataPath(
       path.join(getUploadsDir(id), "waveform.json")
     );
@@ -93,7 +92,18 @@ export async function GET(
       } catch {}
     }
 
-    const peaks = await extractWaveformPeaks(safeMediaPath);
+    const wavPath = assertSafeDataPath(path.join(getUploadsDir(id), "audio16k.wav"));
+    let audioSourcePath: string | null = fs.existsSync(wavPath) ? wavPath : null;
+
+    if (!audioSourcePath) {
+      const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
+      if (!resolvedMedia || !fs.existsSync(resolvedMedia)) {
+        return NextResponse.json({ peaks: [], durationSec: sermon.durationSec || 0 });
+      }
+      audioSourcePath = assertSafeMediaReadPath(resolvedMedia);
+    }
+
+    const peaks = await extractWaveformPeaks(audioSourcePath);
     if (peaks.length > 0) {
       fs.writeFileSync(
         cachePath,

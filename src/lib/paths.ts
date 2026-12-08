@@ -155,6 +155,10 @@ export function getRendersDir(sermonId?: string): string {
   return sermonId ? path.join(base, sermonId) : base;
 }
 
+export function getChunkUploadsDir(): string {
+  return path.join(getDataDir(), "uploads", "_chunk_uploads");
+}
+
 export function getFontsDir(): string {
   const candidates = [
     process.env.AMBO_FONTS_DIR ? path.resolve(process.env.AMBO_FONTS_DIR) : "",
@@ -230,12 +234,20 @@ export function resolveStoredDataFilePath(storedPath: string | null | undefined)
     return normalized;
   }
 
+  // Honor valid external drive or existing local absolute paths before attempting internal rebasing
+  if (fs.existsSync(normalized)) {
+    return normalized;
+  }
+
+  const uuidPrefixRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i;
   const slashPath = storedPath.replace(/\\/g, "/");
   for (const folder of ["uploads", "renders"] as const) {
     const marker = `/${folder}/`;
     const idx = slashPath.lastIndexOf(marker);
     if (idx !== -1) {
-      const rel = slashPath.slice(idx + marker.length).split("/").filter(Boolean);
+      const rest = slashPath.slice(idx + marker.length);
+      if (!uuidPrefixRe.test(rest)) continue;
+      const rel = rest.split("/").filter(Boolean);
       const rebased = path.resolve(activeDataDir, folder, ...rel);
       if (rebased.startsWith(activeDataDir + path.sep) && fs.existsSync(rebased)) {
         return rebased;
@@ -243,16 +255,14 @@ export function resolveStoredDataFilePath(storedPath: string | null | undefined)
     }
   }
 
-  if (fs.existsSync(normalized)) {
-    return normalized;
-  }
-
-  // Return rebased path if it falls under uploads/renders even when file doesn't exist yet
+  // Return rebased path if it falls under uploads/<uuid>/ or renders/<uuid>/ even when file doesn't exist yet
   for (const folder of ["uploads", "renders"] as const) {
     const marker = `/${folder}/`;
     const idx = slashPath.lastIndexOf(marker);
     if (idx !== -1) {
-      const rel = slashPath.slice(idx + marker.length).split("/").filter(Boolean);
+      const rest = slashPath.slice(idx + marker.length);
+      if (!uuidPrefixRe.test(rest)) continue;
+      const rel = rest.split("/").filter(Boolean);
       const rebased = path.resolve(activeDataDir, folder, ...rel);
       if (rebased.startsWith(activeDataDir + path.sep)) {
         return rebased;

@@ -1,5 +1,17 @@
-import { ASSET_TYPES, type AssetType, type TranscriptSegment } from "../types";
+import {
+  ASSET_TYPES,
+  type AssetType,
+  type AudioSignalsData,
+  type ClipCategory,
+  type TranscriptSegment,
+} from "../types";
 import { callLlmCompletion, type LlmConfig } from "./provider";
+import {
+  buildMultimodalShortlist,
+  computePositionMetadata,
+  computeTargetClipCount,
+  type ScoredClipCandidate,
+} from "./clip-scoring";
 import {
   generateOfflineBundle,
   selectOfflineClips,
@@ -38,6 +50,158 @@ function getPromptText(
   return userPrompts?.[key]?.promptText?.trim() || fallback;
 }
 
+const VALID_CLIP_CATEGORIES = new Set<Exclude<ClipCategory, "userCreated">>([
+  "Application",
+  "Inspirational",
+  "Pastoral",
+  "Teaching",
+  "Humor & Story",
+]);
+
+function normalizeClipCategory(
+  raw: unknown,
+  fallback: Exclude<ClipCategory, "userCreated">
+): Exclude<ClipCategory, "userCreated"> {
+  if (typeof raw === "string" && VALID_CLIP_CATEGORIES.has(raw as Exclude<ClipCategory, "userCreated">)) {
+    return raw as Exclude<ClipCategory, "userCreated">;
+  }
+  return fallback;
+}
+
+function formatShortlistForLlm(shortlist: ScoredClipCandidate[]): string {
+  return shortlist
+    .map((c, idx) => {
+      const dur = Math.max(1, Math.round((c.endMs - c.startMs) / 1000));
+      const cues = (c.metadata.signals || [])
+        .map((s) => {
+          if (typeof s.timestampSec === "number") {
+            const m = Math.floor(s.timestampSec / 60);
+            const sec = Math.floor(s.timestampSec % 60);
+            const pct = typeof s.confidence === "number" ? ` ${Math.round(s.confidence * 100)}%` : "";
+            return `${s.label} @ ${m}:${String(sec).padStart(2, "0")}${pct}`;
+          }
+          return s.label;
+        })
+        .join(", ");
+      const cueStr = cues ? ` | Cues: ${cues}` : "";
+      return `[#${idx} | ${c.startMs}-${c.endMs}ms | ${c.metadata.positionSection} (${c.metadata.positionPercent}%) | ${dur}s | Score ${c.score}${cueStr}]\nTopic hint: ${c.metadata.topic} (${c.metadata.theme})\nText: ${c.transcriptExcerpt}`;
+    })
+    .join("\n\n");
+}
+
+function mergeLlmRerankedClips(
+  rawParsed: unknown,
+  shortlist: ScoredClipCandidate[],
+  totalDur: number,
+  maxClips: number
+): GeneratedClipCandidate[] {
+  if (!Array.isArray(rawParsed) || shortlist.length === 0) return [];
+
+  const scoredResults: Array<GeneratedClipCandidate & { fusedScore: number }> = [];
+
+  for (const item of rawParsed) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    let base: ScoredClipCandidate | undefined;
+    const candIdx = Number(obj.candidateIndex);
+    if (Number.isInteger(candIdx) && candIdx >= 0 && candIdx < shortlist.length) {
+      base = shortlist[candIdx];
+    }
+
+    const rawStart = Number(obj.startMs);
+    const rawEnd = Number(obj.endMs);
+    if (!base && Number.isFinite(rawStart) && Number.isFinite(rawEnd)) {
+      base = shortlist.find(
+        (c) => Math.max(c.startMs, rawStart) < Math.min(c.endMs, rawEnd)
+      );
+    }
+    if (!base) continue;
+
+    let startMs = base.startMs;
+    let endMs = base.endMs;
+    if (Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawEnd > rawStart + 4000) {
+      const clampedStart = Math.max(0, Math.max(base.startMs - 8000, Math.round(rawStart)));
+      const clampedEnd = Math.min(base.endMs + 8000, Math.round(rawEnd));
+      if (clampedEnd > clampedStart + 4000) {
+        startMs = clampedStart;
+        endMs = clampedEnd;
+      }
+    }
+
+    const llmScoreRaw = Number(obj.llmScore);
+    const llmScore10 = Number.isFinite(llmScoreRaw)
+      ? Math.max(1, Math.min(10, llmScoreRaw))
+      : 7;
+    const fusedScore = Math.round(llmScore10 * 10 * 0.6 + base.score * 0.4);
+
+    const pos = computePositionMetadata(startMs, endMs, totalDur);
+    const title =
+      typeof obj.title === "string" && obj.title.trim()
+        ? obj.title.trim().slice(0, 90)
+        : base.title;
+    const category = normalizeClipCategory(obj.category, base.category);
+    const topic =
+      typeof obj.topic === "string" && obj.topic.trim()
+        ? obj.topic.trim().slice(0, 60)
+        : base.metadata.topic;
+    const theme =
+      typeof obj.theme === "string" && obj.theme.trim()
+        ? obj.theme.trim().slice(0, 60)
+        : base.metadata.theme;
+    const overview =
+      typeof obj.overview === "string" && obj.overview.trim()
+        ? obj.overview.trim().slice(0, 280)
+        : base.metadata.overview;
+    const whyClippable =
+      typeof obj.whyClippable === "string" && obj.whyClippable.trim()
+        ? obj.whyClippable.trim().slice(0, 180)
+        : base.metadata.whyClippable;
+    const transcriptExcerpt =
+      typeof obj.transcriptExcerpt === "string" && obj.transcriptExcerpt.trim().length > 15
+        ? obj.transcriptExcerpt.trim()
+        : base.transcriptExcerpt;
+
+    scoredResults.push({
+      title,
+      category,
+      startMs,
+      endMs,
+      transcriptExcerpt,
+      fusedScore,
+      metadata: {
+        overview,
+        topic,
+        theme,
+        whyClippable,
+        positionSection: pos.positionSection,
+        positionPercent: pos.positionPercent,
+        score: fusedScore,
+        signals: base.metadata.signals,
+      },
+    });
+  }
+
+  scoredResults.sort((a, b) => b.fusedScore - a.fusedScore);
+  const picked: GeneratedClipCandidate[] = [];
+  for (const cand of scoredResults) {
+    if (picked.length >= maxClips) break;
+    const overlaps = picked.some(
+      (c) => Math.max(c.startMs, cand.startMs) < Math.min(c.endMs, cand.endMs) - 3000
+    );
+    if (!overlaps) {
+      picked.push({
+        title: cand.title,
+        category: cand.category,
+        startMs: cand.startMs,
+        endMs: cand.endMs,
+        transcriptExcerpt: cand.transcriptExcerpt,
+        metadata: cand.metadata,
+      });
+    }
+  }
+  return picked.sort((a, b) => a.startMs - b.startMs);
+}
+
 export async function generateAllSermonResources(params: {
   title: string;
   text: string;
@@ -45,15 +209,16 @@ export async function generateAllSermonResources(params: {
   durationSec: number;
   config: LlmConfig;
   userPrompts?: EffectivePromptMap;
+  audioSignals?: AudioSignalsData | null;
 }): Promise<{
   topic: string;
   assets: Record<string, string>;
   clips: GeneratedClipCandidate[];
 }> {
-  const { title, text, segments, durationSec, config, userPrompts } = params;
+  const { title, text, segments, durationSec, config, userPrompts, audioSignals = null } = params;
 
   // Always compute offline fallback first so every asset is guaranteed populated
-  const fallback = generateOfflineBundle({ title, text, segments, durationSec });
+  const fallback = generateOfflineBundle({ title, text, segments, durationSec, audioSignals });
 
   if (config.provider === "offline") {
     return fallback;
@@ -61,13 +226,22 @@ export async function generateAllSermonResources(params: {
 
   try {
     const truncated = text.slice(0, 60000);
-    const segmentGuide =
+    const totalDur = Math.max(
+      1,
+      durationSec || 0,
+      segments.length > 0 ? segments[segments.length - 1].end : 0
+    );
+    const targetClipCount = computeTargetClipCount(totalDur);
+    const shortlist =
       segments.length > 0
-        ? segments
-            .slice(0, 140)
-            .map((s) => `[${Math.round(s.start * 1000)}-${Math.round(s.end * 1000)}] ${s.text}`)
-            .join("\n")
-        : "";
+        ? buildMultimodalShortlist({
+            segments,
+            transcriptText: text,
+            durationSec: totalDur,
+            audioSignals,
+            maxCandidates: Math.min(24, Math.max(12, targetClipCount * 3)),
+          })
+        : [];
 
     const globalVoice = getPromptText(
       userPrompts,
@@ -116,13 +290,14 @@ ${schemaLines}
         typeof parsed.topic === "string" && parsed.topic.trim() ? parsed.topic.trim() : fallback.topic;
 
       let chosenClips = fallback.clips;
-      if (segmentGuide) {
+      if (shortlist.length > 0) {
         try {
           const clipInstruction = getPromptText(
             userPrompts,
             "clips",
-            "Select 4 high-impact vertical video clips (each 15-65 seconds long if duration allows)."
+            `Select up to ${targetClipCount} high-impact vertical video clips spanning the video.`
           );
+          const candidateBlock = formatShortlistForLlm(shortlist);
           const clipRaw = await callLlmCompletion(
             config,
             [
@@ -130,33 +305,31 @@ ${schemaLines}
               {
                 role: "user",
                 content: `${clipInstruction}
-From these timestamped sermon segments ([startMs-endMs] text), return JSON:
-{"clips":[{"title":"4-6 word hook","category":"Application|Inspirational|Pastoral|Teaching","startMs":number,"endMs":number,"transcriptExcerpt":"exact words"}]}
+Video length: ${Math.round(totalDur)}s. Target clip count: up to ${targetClipCount} non-overlapping clips (never more than ${targetClipCount}; pick fewer only if fewer are truly compelling). Prioritize moments with audience reactions (laughter, applause), vocal energy, standalone clarity, and span across the whole video.
 
-Segments:
-${segmentGuide.slice(0, 24000)}`,
+From the multimodal candidate windows below, return JSON:
+{"clips":[{"candidateIndex":0,"startMs":number,"endMs":number,"title":"4-6 word hook","category":"Application|Inspirational|Pastoral|Teaching|Humor & Story","topic":"2-4 word topic","theme":"Overarching theme","overview":"1-2 sentence high-level summary of what happens in the clip","whyClippable":"Why this moment works well as a clip","llmScore":9,"transcriptExcerpt":"exact words"}]}
+
+Candidates:
+${candidateBlock.slice(0, 28000)}`,
               },
             ],
-            { jsonMode: true, maxTokens: 1500, temperature: 0.3, timeoutMs: 45000 }
+            { jsonMode: true, maxTokens: 2500, temperature: 0.3, timeoutMs: 55000 }
           );
           const parsedClips = extractJsonBlock(clipRaw);
           if (parsedClips && Array.isArray(parsedClips.clips) && parsedClips.clips.length > 0) {
-            const valid = parsedClips.clips
-              .filter(
-                (c: unknown): c is GeneratedClipCandidate =>
-                  typeof c === "object" &&
-                  c !== null &&
-                  typeof (c as GeneratedClipCandidate).startMs === "number" &&
-                  typeof (c as GeneratedClipCandidate).endMs === "number" &&
-                  (c as GeneratedClipCandidate).endMs > (c as GeneratedClipCandidate).startMs + 2000
-              )
-              .slice(0, 5);
+            const valid = mergeLlmRerankedClips(
+              parsedClips.clips,
+              shortlist,
+              totalDur,
+              targetClipCount
+            );
             if (valid.length > 0) {
               chosenClips = valid;
             }
           }
         } catch {
-          // Keep offline timed clips
+          // Keep offline multimodal clips
         }
       }
 
@@ -228,10 +401,77 @@ ${text.slice(0, 60000)}
 }
 
 export async function findMoreClipCandidates(params: {
+  title?: string;
   segments: TranscriptSegment[];
   transcriptText: string;
+  durationSec?: number;
+  audioSignals?: AudioSignalsData | null;
   existingRanges: Array<{ startMs: number; endMs: number }>;
   config: LlmConfig;
 }): Promise<GeneratedClipCandidate[]> {
-  return selectOfflineClips(params.segments, params.transcriptText, 3, params.existingRanges);
+  const {
+    title = "",
+    segments,
+    transcriptText,
+    durationSec = 0,
+    audioSignals = null,
+    existingRanges,
+    config,
+  } = params;
+  const totalDur = Math.max(
+    1,
+    durationSec || 0,
+    segments.length > 0 ? segments[segments.length - 1].end : 0
+  );
+
+  const offlineFallback = selectOfflineClips(
+    segments,
+    transcriptText,
+    3,
+    existingRanges,
+    totalDur,
+    audioSignals
+  );
+
+  if (config.provider === "offline" || segments.length === 0) {
+    return offlineFallback;
+  }
+
+  try {
+    const shortlist = buildMultimodalShortlist({
+      segments,
+      transcriptText,
+      durationSec: totalDur,
+      audioSignals,
+      excludeRanges: existingRanges,
+      maxCandidates: 12,
+    });
+    if (shortlist.length === 0) return offlineFallback;
+
+    const raw = await callLlmCompletion(
+      config,
+      [
+        { role: "system", content: "You select engaging standalone short video clips. Return strictly valid JSON." },
+        {
+          role: "user",
+          content: `Select up to 3 new non-overlapping highlight clips from "${title || "this video"}" from the candidates below. Return JSON:
+{"clips":[{"candidateIndex":0,"startMs":number,"endMs":number,"title":"4-6 word hook","category":"Application|Inspirational|Pastoral|Teaching|Humor & Story","topic":"2-4 word topic","theme":"Overarching theme","overview":"1-2 sentence summary","whyClippable":"Why this moment works","llmScore":8,"transcriptExcerpt":"exact words"}]}
+
+Candidates:
+${formatShortlistForLlm(shortlist).slice(0, 18000)}`,
+        },
+      ],
+      { jsonMode: true, maxTokens: 1500, temperature: 0.3, timeoutMs: 35000 }
+    );
+
+    const parsed = extractJsonBlock(raw);
+    if (parsed && Array.isArray(parsed.clips)) {
+      const merged = mergeLlmRerankedClips(parsed.clips, shortlist, totalDur, 3);
+      if (merged.length > 0) return merged;
+    }
+  } catch {
+    // Fallback cleanly to multimodal offline selection
+  }
+
+  return offlineFallback;
 }

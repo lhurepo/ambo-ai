@@ -11,12 +11,23 @@ export function formatHomeDisplayPath(absPath: string): string {
   return clean;
 }
 
+function safeRealpath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 export function isPathWithinAllowedExportRoots(absPath: string): boolean {
   const home = path.resolve(getRuntimeHomeDir());
   const resolved = path.resolve(absPath);
   const tmpRoot = path.resolve(getRuntimeTmpDir());
   const dataRoot = path.resolve(getDataDir());
-  const allowedRoots = [home, tmpRoot, dataRoot, "/Volumes", "/tmp", "/media", "/mnt"];
+  const baseRoots = [home, tmpRoot, dataRoot, "/Volumes", "/tmp", "/media", "/mnt"];
+  const allowedRoots = Array.from(
+    new Set(baseRoots.flatMap((r) => [path.resolve(r), safeRealpath(r)]))
+  );
   if (process.platform === "win32") {
     // Allow user-chosen local or external Windows drives (e.g. D:\Sermons)
     if (/^[a-zA-Z]:\\/.test(resolved) && !resolved.toLowerCase().startsWith("c:\\windows")) {

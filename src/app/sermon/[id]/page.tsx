@@ -14,6 +14,7 @@ import {
   FileText,
   Film,
   FolderOpen,
+  HardDrive,
   Headphones,
   Loader2,
   Mail,
@@ -21,7 +22,6 @@ import {
   Mic,
   Package,
   Plus,
-  RefreshCw,
   Share2,
 } from "lucide-react";
 import { AuthenticatedShell } from "@/components/layout/AuthenticatedShell";
@@ -30,6 +30,7 @@ import { InteractiveTranscript } from "@/components/sermon/InteractiveTranscript
 import { SermonChatPanel } from "@/components/sermon/SermonChatPanel";
 import { ClipStudio, type ClipItem } from "@/components/clips/ClipStudio";
 import { NewSermonModal } from "@/components/sermon/NewSermonModal";
+import { ProcessingStatusCard } from "@/components/sermon/ProcessingStatusCard";
 import { GardenPdfModal } from "@/components/sermon/GardenPdfModal";
 import {
   downloadMediaEndpoint,
@@ -38,9 +39,12 @@ import {
   saveBlobWithMode,
 } from "@/lib/client-download";
 import { useToast } from "@/components/ui/ToastProvider";
+import { getDesktopApi } from "@/lib/desktop";
 import type {
   AssetType,
+  AudioSignalsData,
   FaceTrackData,
+  MediaStorageMode,
   SermonPdfState,
   SermonWorkspaceState,
   TranscriptSegment,
@@ -60,6 +64,11 @@ interface SermonDetail {
   progressMessage: string;
   errorMessage: string | null;
   hasMedia: boolean;
+  mediaStorageMode?: MediaStorageMode;
+  mediaSizeBytes?: number;
+  mediaLinkedPath?: string | null;
+  mediaMissingExternal?: boolean;
+  audioSignals?: AudioSignalsData | null;
   hasManuscript: boolean;
   mediaFileName: string | null;
   manuscriptFileName: string | null;
@@ -120,6 +129,7 @@ export default function SermonWorkspacePage() {
     null
   );
   const [retrying, setRetrying] = useState(false);
+  const [streamConnected, setStreamConnected] = useState(false);
   const appliedDeepLinkRef = useRef(false);
   const restoredWorkspaceRef = useRef(false);
   const editingDirtyRef = useRef(false);
@@ -169,10 +179,14 @@ export default function SermonWorkspacePage() {
         if (localRaw) ws = { ...ws, ...JSON.parse(localRaw) };
       } catch {}
       if (ws.topTab && ["sermon", "feedback", "discipleship", "socials", "clips", "comms"].includes(ws.topTab)) {
-        if (!(ws.topTab === "clips" && !data.sermon.hasMedia)) {
+        const canOpenClips =
+          data.sermon.hasMedia ||
+          data.sermon.mediaMissingExternal ||
+          (Array.isArray(data.clips) && data.clips.length > 0);
+        if (!(ws.topTab === "clips" && !canOpenClips)) {
           setTopTab(ws.topTab as TopTab);
         }
-      } else if (data.sermon.sourceType === "manuscript" && !data.sermon.hasMedia) {
+      } else if (data.sermon.sourceType === "manuscript" && !data.sermon.hasMedia && !data.sermon.mediaMissingExternal) {
         setTopTab("feedback");
       }
       if (ws.sermonSubTab) setSermonSubTab(ws.sermonSubTab as typeof sermonSubTab);
@@ -189,9 +203,15 @@ export default function SermonWorkspacePage() {
   }, [loadSermon]);
 
   useEffect(() => {
-    if (!sermon || sermon.status === "completed" || sermon.status === "error") return;
+    if (!sermon || sermon.status === "completed" || sermon.status === "error") {
+      setStreamConnected(false);
+      return;
+    }
     const es = new EventSource(`/api/sermons/${sermonId}/events`);
+    es.onopen = () => setStreamConnected(true);
+    es.onerror = () => setStreamConnected(false);
     es.onmessage = (ev) => {
+      setStreamConnected(true);
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "status") {
@@ -214,8 +234,9 @@ export default function SermonWorkspacePage() {
         }
       } catch {}
     };
-    const fallbackPoll = setInterval(loadSermon, 4000);
+    const fallbackPoll = setInterval(loadSermon, 3000);
     return () => {
+      setStreamConnected(false);
       es.close();
       clearInterval(fallbackPoll);
     };
@@ -382,6 +403,40 @@ export default function SermonWorkspacePage() {
       toastError(err instanceof Error ? err.message : "Retry failed.");
     } finally {
       setRetrying(false);
+    }
+  };
+
+  const handleRelinkMedia = async () => {
+    try {
+      let chosenPath = "";
+      const desktop = getDesktopApi();
+      if (desktop?.pickMediaFile) {
+        const picked = await desktop.pickMediaFile("Locate Linked Video or Audio File");
+        if (picked.cancelled || !picked.path) return;
+        chosenPath = picked.path;
+      } else {
+        const res = await fetch("/api/system/folders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "pick_media" }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Could not open file picker.");
+        if (data.cancelled || !data.path) return;
+        chosenPath = data.path;
+      }
+
+      const patchRes = await fetch(`/api/sermons/${sermonId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ relinkMediaPath: chosenPath }),
+      });
+      const patchData = await patchRes.json();
+      if (!patchRes.ok) throw new Error(patchData.error || "Could not re-link media.");
+      success("Media file re-linked.");
+      await loadSermon();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Re-link failed.");
     }
   };
 
@@ -635,6 +690,18 @@ export default function SermonWorkspacePage() {
                   })}
                 </span>
                 {sermon.mediaFileName && <span>· {sermon.mediaFileName}</span>}
+                {sermon.mediaStorageMode === "linked" && (
+                  <span
+                    title={sermon.mediaLinkedPath || undefined}
+                    className="inline-flex items-center gap-1 rounded-full bg-[#F4F2E6] px-2 py-0.5 text-[10px] font-medium text-[#1D3519]"
+                  >
+                    <HardDrive className="h-3 w-3" aria-hidden="true" />
+                    {sermon.mediaSizeBytes && sermon.mediaSizeBytes > 0
+                      ? `${(sermon.mediaSizeBytes / 1024 ** 3).toFixed(1)} GB · `
+                      : ""}
+                    Linked from drive
+                  </span>
+                )}
                 {sermon.manuscriptFileName && <span>· {sermon.manuscriptFileName}</span>}
               </div>
             </div>
@@ -651,7 +718,7 @@ export default function SermonWorkspacePage() {
                 Add manuscript
               </button>
             )}
-            {!sermon.hasMedia && (
+            {!sermon.hasMedia && !sermon.mediaMissingExternal && (
               <button
                 type="button"
                 onClick={() => setAttachModal("media")}
@@ -721,49 +788,54 @@ export default function SermonWorkspacePage() {
           </div>
         )}
 
-        {sermon.status !== "completed" && (
-          <div
-            className={`mt-4 rounded-xl border px-4 py-3 ${
-              sermon.status === "error"
-                ? "border-rose-200 bg-rose-50 text-rose-700"
-                : "border-[#E5EAEF] bg-white text-[#0D1F28]"
-            }`}
-          >
-            <div className="flex items-center justify-between text-xs font-medium">
-              <span className="inline-flex items-center gap-2">
-                {sermon.status !== "error" && (
-                  <Loader2 className="h-4 w-4 animate-spin text-[#002A3C]" aria-hidden="true" />
-                )}
-                {sermon.status === "error" ? `Error: ${sermon.errorMessage}` : sermon.progressMessage}
-              </span>
-              {sermon.status === "error" ? (
-                <button
-                  type="button"
-                  disabled={retrying}
-                  onClick={() => void handleRetryProcessing()}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-white px-3 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-60"
-                >
-                  <RefreshCw className={`h-3 w-3 ${retrying ? "animate-spin" : ""}`} aria-hidden="true" />
-                  Retry processing
-                </button>
-              ) : (
-                <span className="font-mono text-[#4E6470]">{sermon.progress}%</span>
-              )}
-            </div>
-            {sermon.status !== "error" && (
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#F3F5F7]">
-                <div
-                  className="h-full rounded-full bg-[#002A3C] transition-all duration-500"
-                  style={{ width: `${Math.max(5, sermon.progress)}%` }}
-                />
-              </div>
-            )}
-          </div>
-        )}
+        <ProcessingStatusCard
+          status={sermon.status}
+          progress={sermon.progress}
+          progressMessage={sermon.progressMessage}
+          errorMessage={sermon.errorMessage}
+          createdAt={sermon.createdAt}
+          streamConnected={streamConnected}
+          retrying={retrying}
+          isLinkedExternal={sermon.mediaStorageMode === "linked"}
+          onRetry={() => void handleRetryProcessing()}
+          onRelinkMedia={() => void handleRelinkMedia()}
+        />
 
         <div className="mt-5 grid flex-1 grid-cols-1 gap-6 lg:grid-cols-12">
           <div className="flex flex-col gap-4 lg:col-span-5 xl:col-span-4">
-            {sermon.hasMedia ? (
+            {sermon.mediaMissingExternal ? (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
+                <div className="flex items-center gap-2 font-semibold">
+                  <HardDrive className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  External drive disconnected
+                </div>
+                <p className="mt-1.5 leading-relaxed text-amber-800">
+                  Expected file:{" "}
+                  <code className="break-all font-mono text-[11px]">
+                    {sermon.mediaLinkedPath || sermon.mediaFileName}
+                  </code>
+                </p>
+                <p className="mt-1 text-[11px] text-amber-700">
+                  Reconnect the drive to play video or export MP4 clips. Your transcript and clip ideas remain safe.
+                </p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleRelinkMedia()}
+                    className="rounded-full bg-[#002A3C] px-3.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#0B435B]"
+                  >
+                    Re-link video file
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void loadSermon()}
+                    className="rounded-full border border-amber-300 bg-white px-3.5 py-1.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
+                  >
+                    Check drive
+                  </button>
+                </div>
+              </div>
+            ) : sermon.hasMedia ? (
               <div className="overflow-hidden rounded-2xl border border-[#E5EAEF] bg-white">
                 {sermon.isVideo ? (
                   <video
@@ -808,15 +880,17 @@ export default function SermonWorkspacePage() {
             <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-hide">
               {(
                 [
-                  ...(sermon.hasMedia ? [{ id: "sermon", label: "Sermon", icon: Mic }] : []),
+                  ...(sermon.hasMedia || sermon.mediaMissingExternal || Boolean(sermon.transcriptText)
+                    ? [{ id: "sermon", label: "Sermon", icon: Mic }]
+                    : []),
                   {
                     id: "feedback",
-                    label: sermon.hasMedia ? "Coach" : "Get feedback",
+                    label: sermon.hasMedia || sermon.mediaMissingExternal ? "Coach" : "Get feedback",
                     icon: CheckCircle2,
                   },
                   { id: "discipleship", label: "Discipleship", icon: BookOpen },
                   { id: "socials", label: "Social media", icon: Share2 },
-                  ...(sermon.hasMedia
+                  ...(sermon.hasMedia || sermon.mediaMissingExternal || clips.length > 0
                     ? [
                         {
                           id: "clips",
@@ -826,7 +900,7 @@ export default function SermonWorkspacePage() {
                       ]
                     : []),
                   { id: "comms", label: "Comms", icon: Mail },
-                  ...(!sermon.hasMedia
+                  ...(!sermon.hasMedia && !sermon.mediaMissingExternal && !sermon.transcriptText
                     ? [{ id: "sermon", label: "Summary & Notes", icon: MessageSquareText }]
                     : []),
                 ] as Array<{
@@ -864,7 +938,9 @@ export default function SermonWorkspacePage() {
                       { id: "points", label: "Points" },
                       { id: "scripture", label: "Scripture" },
                       { id: "quotes", label: "Quotes" },
-                      ...(sermon.hasMedia ? [{ id: "transcript", label: "Transcript" }] : []),
+                      ...(sermon.hasMedia || sermon.mediaMissingExternal || Boolean(sermon.transcriptText)
+                        ? [{ id: "transcript", label: "Transcript" }]
+                        : []),
                     ] as Array<{
                       id: "summary" | "points" | "scripture" | "quotes" | "transcript";
                       label: string;
@@ -1109,6 +1185,8 @@ export default function SermonWorkspacePage() {
                 durationSec={sermon.durationSec}
                 segments={sermon.segments || []}
                 faceTrack={sermon.faceTrack}
+                audioSignals={sermon.audioSignals || null}
+                mediaMissingExternal={Boolean(sermon.mediaMissingExternal)}
                 clips={clips}
                 selectedClipId={selectedClipId}
                 onSelectClip={setSelectedClipId}

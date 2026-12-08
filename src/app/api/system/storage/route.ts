@@ -53,7 +53,9 @@ function dirSizeBytes(dirPath: string): { totalBytes: number; tempBytes: number 
             ent.name.endsWith("-tmp.zip") ||
             ent.name.endsWith(".extracted.json") ||
             ent.name.endsWith(".pre-restore.bak") ||
-            ent.name === "audio16k.wav"
+            ent.name === "audio16k.wav" ||
+            ent.name === "preview_proxy.mp4" ||
+            cur.includes(`${path.sep}_chunk_uploads`)
           ) {
             tempBytes += st.size;
           }
@@ -177,7 +179,9 @@ function cleanTempFilesInDir(dirPath: string): number {
           ent.name.endsWith("-tmp.zip") ||
           ent.name.endsWith(".extracted.json") ||
           ent.name.endsWith(".pre-restore.bak") ||
-          ent.name === "audio16k.wav"
+          ent.name === "audio16k.wav" ||
+          ent.name === "preview_proxy.mp4" ||
+          cur.includes(`${path.sep}_chunk_uploads`)
         ) {
           try {
             const sz = fs.statSync(full).size;

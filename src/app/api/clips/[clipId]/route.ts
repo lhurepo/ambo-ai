@@ -4,8 +4,9 @@ import { and, eq } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { aiSettings, clips, sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
+import { ensureClipMetadata } from "@/lib/ai/clip-scoring";
 import { resolveStoredDataFilePath } from "@/lib/paths";
-import { DEFAULT_CAPTION_SETTINGS } from "@/lib/types";
+import { DEFAULT_CAPTION_SETTINGS, type AudioSignalsData } from "@/lib/types";
 import { isValidUuid, safeErrorResponse } from "@/lib/security";
 
 export async function PATCH(
@@ -37,6 +38,7 @@ export async function PATCH(
       startMs: number;
       endMs: number;
       captionSettingsJson: string;
+      metadataJson: string;
       renderStatus: string;
       updatedAt: number;
     }> = { updatedAt: Date.now() };
@@ -51,6 +53,29 @@ export async function PATCH(
     if (typeof body.endMs === "number") {
       updates.endMs = Math.max((updates.startMs ?? clip.startMs) + 1000, Math.round(body.endMs));
       updates.renderStatus = "pending";
+    }
+
+    let audioSignals: AudioSignalsData | null = null;
+    if (sermon.audioSignalsJson) {
+      try {
+        audioSignals = JSON.parse(sermon.audioSignalsJson) as AudioSignalsData;
+      } catch {}
+    }
+
+    if (updates.startMs !== undefined || updates.endMs !== undefined) {
+      const nextMeta = ensureClipMetadata(
+        clip.metadataJson,
+        {
+          startMs: updates.startMs ?? clip.startMs,
+          endMs: updates.endMs ?? clip.endMs,
+          title: updates.title ?? clip.title,
+          category: clip.category,
+          transcriptExcerpt: clip.transcriptExcerpt,
+        },
+        sermon.durationSec || 0,
+        audioSignals
+      );
+      updates.metadataJson = JSON.stringify(nextMeta);
     }
 
     if (body.captionSettings && typeof body.captionSettings === "object") {
@@ -88,6 +113,12 @@ export async function PATCH(
             renderedPath:
               resolvedRendered && fs.existsSync(resolvedRendered) ? resolvedRendered : updated.renderedPath,
             captionSettings: JSON.parse(updated.captionSettingsJson),
+            metadata: ensureClipMetadata(
+              updated.metadataJson,
+              updated,
+              sermon.durationSec || 0,
+              audioSignals
+            ),
           }
         : null,
     });

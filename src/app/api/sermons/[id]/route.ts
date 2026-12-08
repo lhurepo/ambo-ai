@@ -1,12 +1,21 @@
 import { NextResponse } from "next/server";
 import fs from "fs";
+import path from "path";
 import { and, asc, eq } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { chatMessages, clips, sermonAssets, sermons } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/auth";
+import { ensureClipMetadata } from "@/lib/ai/clip-scoring";
 import { startSermonPipeline } from "@/lib/jobs/pipeline";
-import { getRendersDir, getUploadsDir, resolveStoredDataFilePath } from "@/lib/paths";
-import { assertSafeDataPath, isValidUuid } from "@/lib/security";
+import { formatHomeDisplayPath } from "@/lib/local-export";
+import { getRendersDir, getUploadsDir, isDesktopMode, resolveStoredDataFilePath } from "@/lib/paths";
+import {
+  assertSafeDataPath,
+  assertSafeMediaReadPath,
+  isLocalLoopbackRequest,
+  isValidUuid,
+} from "@/lib/security";
+import type { AudioSignalsData } from "@/lib/types";
 
 export async function GET(
   _req: Request,
@@ -38,6 +47,13 @@ export async function GET(
     assets[row.assetType] = row.content;
   }
 
+  let audioSignals: AudioSignalsData | null = null;
+  try {
+    audioSignals = sermon.audioSignalsJson
+      ? (JSON.parse(sermon.audioSignalsJson) as AudioSignalsData)
+      : null;
+  } catch {}
+
   const clipRows = db
     .select()
     .from(clips)
@@ -57,6 +73,18 @@ export async function GET(
             return {};
           }
         })(),
+        metadata: ensureClipMetadata(
+          c.metadataJson,
+          {
+            startMs: c.startMs,
+            endMs: c.endMs,
+            title: c.title,
+            category: c.category,
+            transcriptExcerpt: c.transcriptExcerpt,
+          },
+          sermon.durationSec || 0,
+          audioSignals
+        ),
       };
     });
 
@@ -97,6 +125,10 @@ export async function GET(
 
   const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
   const resolvedManuscript = resolveStoredDataFilePath(sermon.manuscriptPath);
+  const hasMedia = Boolean(resolvedMedia && fs.existsSync(resolvedMedia));
+  const mediaMissingExternal = Boolean(
+    sermon.mediaPath && sermon.mediaStorageMode === "linked" && !hasMedia
+  );
 
   return NextResponse.json({
     sermon: {
@@ -112,7 +144,15 @@ export async function GET(
       progress: sermon.progress,
       progressMessage: sermon.progressMessage,
       errorMessage: sermon.errorMessage,
-      hasMedia: Boolean(resolvedMedia && fs.existsSync(resolvedMedia)),
+      hasMedia,
+      mediaStorageMode: sermon.mediaStorageMode || "copied",
+      mediaSizeBytes: sermon.mediaSizeBytes || 0,
+      mediaLinkedPath:
+        sermon.mediaStorageMode === "linked" && sermon.mediaPath
+          ? formatHomeDisplayPath(sermon.mediaPath)
+          : null,
+      mediaMissingExternal,
+      audioSignals,
       hasManuscript: Boolean(
         (resolvedManuscript && fs.existsSync(resolvedManuscript)) || sermon.manuscriptText
       ),
@@ -181,8 +221,33 @@ export async function PATCH(
     pdfStateJson: string;
     workspaceStateJson: string;
     clipsUnseen: number;
+    mediaPath: string;
+    mediaFileName: string;
+    mediaStorageMode: string;
+    mediaSizeBytes: number;
+    errorMessage: string | null;
     updatedAt: number;
   }> = { updatedAt: Date.now() };
+
+  if (typeof body.relinkMediaPath === "string" && body.relinkMediaPath.trim()) {
+    if (!isDesktopMode() && !isLocalLoopbackRequest(req)) {
+      return NextResponse.json({ error: "Local drive re-linking is only available locally." }, { status: 403 });
+    }
+    try {
+      const safePath = assertSafeMediaReadPath(body.relinkMediaPath);
+      const stat = fs.statSync(safePath);
+      updates.mediaPath = safePath;
+      updates.mediaFileName = path.basename(safePath);
+      updates.mediaStorageMode = "linked";
+      updates.mediaSizeBytes = stat.size;
+      updates.errorMessage = null;
+    } catch (err) {
+      return NextResponse.json(
+        { error: err instanceof Error ? err.message : "Could not access media file." },
+        { status: 400 }
+      );
+    }
+  }
 
   if (typeof body.title === "string" && body.title.trim()) updates.title = body.title.trim();
   if (typeof body.speaker === "string") updates.speaker = body.speaker.trim();

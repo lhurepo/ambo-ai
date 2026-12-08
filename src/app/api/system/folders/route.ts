@@ -13,7 +13,7 @@ import {
   validateAndResolveExportDir,
 } from "@/lib/local-export";
 import { getRuntimeHomeDir } from "@/lib/paths";
-import { safeErrorResponse } from "@/lib/security";
+import { assertSafeMediaReadPath, safeErrorResponse } from "@/lib/security";
 
 function execFileAsync(
   cmd: string,
@@ -146,6 +146,87 @@ export async function POST(req: Request) {
         ok: false,
         unsupported: true,
         message: "Type a folder path directly (for example ~/Downloads or ~/Desktop/Sermons).",
+      });
+    }
+
+    if (action === "pick_media") {
+      if (process.platform === "darwin") {
+        let chosen = "";
+        try {
+          const { stdout } = await execFileAsync("osascript", [
+            "-e",
+            'POSIX path of (choose file with prompt "Choose Video or Audio File for Ambo AI" of type {"public.movie", "public.audio"})',
+          ]);
+          chosen = stdout.trim();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("-128") || msg.toLowerCase().includes("cancel")) {
+            return NextResponse.json({ ok: true, cancelled: true });
+          }
+          console.error("[Ambo AI] macOS pick_media error:", err);
+          return NextResponse.json(
+            { ok: false, error: "Could not open Finder file picker." },
+            { status: 500 }
+          );
+        }
+        if (!chosen) return NextResponse.json({ ok: true, cancelled: true });
+        try {
+          const safePath = assertSafeMediaReadPath(chosen);
+          const stat = fs.statSync(safePath);
+          return NextResponse.json({
+            ok: true,
+            cancelled: false,
+            path: safePath,
+            displayPath: formatHomeDisplayPath(safePath),
+            fileName: path.basename(safePath),
+            sizeBytes: stat.size,
+          });
+        } catch (err) {
+          console.warn("[Ambo AI] pick_media rejected path:", err);
+          return NextResponse.json(
+            { ok: false, error: "Selected file is not a supported video or audio format." },
+            { status: 400 }
+          );
+        }
+      }
+
+      const zen = spawnSync("which", ["zenity"], { encoding: "utf8" });
+      if (zen.status === 0) {
+        let chosen = "";
+        try {
+          const { stdout } = await execFileAsync("zenity", [
+            "--file-selection",
+            "--title=Choose Video or Audio File for Ambo AI",
+          ]);
+          chosen = stdout.trim();
+        } catch {
+          return NextResponse.json({ ok: true, cancelled: true });
+        }
+        if (!chosen) return NextResponse.json({ ok: true, cancelled: true });
+        try {
+          const safePath = assertSafeMediaReadPath(chosen);
+          const stat = fs.statSync(safePath);
+          return NextResponse.json({
+            ok: true,
+            cancelled: false,
+            path: safePath,
+            displayPath: formatHomeDisplayPath(safePath),
+            fileName: path.basename(safePath),
+            sizeBytes: stat.size,
+          });
+        } catch (err) {
+          console.warn("[Ambo AI] zenity pick_media rejected path:", err);
+          return NextResponse.json(
+            { ok: false, error: "Selected file is not a supported video or audio format." },
+            { status: 400 }
+          );
+        }
+      }
+
+      return NextResponse.json({
+        ok: false,
+        unsupported: true,
+        message: "Native file picker is unavailable on this platform; choose a file with the browser upload button.",
       });
     }
 

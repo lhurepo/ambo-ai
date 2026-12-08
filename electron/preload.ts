@@ -34,6 +34,10 @@ contextBridge.exposeInMainWorld("amboDesktop", {
   },
   pickFolder: (title?: string): Promise<{ cancelled: boolean; path?: string }> =>
     ipcRenderer.invoke("ambo:pick-folder", title),
+  pickMediaFile: (
+    title?: string
+  ): Promise<{ cancelled: boolean; path?: string; fileName?: string; sizeBytes?: number }> =>
+    ipcRenderer.invoke("ambo:pick-media-file", title),
   revealInFolder: (targetPath: string): Promise<boolean> =>
     ipcRenderer.invoke("ambo:reveal-in-folder", targetPath),
   openDataFolder: (): Promise<boolean> => ipcRenderer.invoke("ambo:open-data-folder"),

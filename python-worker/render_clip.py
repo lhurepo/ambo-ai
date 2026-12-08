@@ -197,6 +197,103 @@ def format_ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+def _probe_video_duration_ffprobe(video_path: str) -> float:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                video_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            val = float((proc.stdout or "").strip() or 0.0)
+            return max(0.0, val)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _detect_face_on_gray(
+    gray: np.ndarray,
+    small_w: int,
+    small_h: int,
+    frontal,
+    profile,
+    prev_x: float,
+    prev_y: float,
+) -> tuple[float, float, bool]:
+    faces = ()
+    if frontal is not None:
+        faces = frontal.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
+    if len(faces) == 0 and profile is not None:
+        faces = profile.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
+    if len(faces) > 0:
+        x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+        return (x + w / 2.0) / float(small_w), (y + h / 2.0) / float(small_h), True
+    return prev_x, prev_y, False
+
+
+def _track_faces_ffmpeg_pipe(
+    video_path: str,
+    width: int,
+    height: int,
+    frontal,
+    profile,
+) -> list[dict]:
+    small_w = 480
+    small_h = max(2, int(round(height * (small_w / float(max(1, width))))) // 2 * 2)
+    frame_bytes = small_w * small_h
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-skip_frame",
+        "nokey",
+        "-i",
+        video_path,
+        "-vf",
+        f"fps=0.5,scale={small_w}:{small_h},format=gray",
+        "-f",
+        "rawvideo",
+        "-",
+    ]
+    raw_points = []
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    idx = 0
+    try:
+        while proc.stdout is not None:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            gray = np.frombuffer(buf, dtype=np.uint8).reshape((small_h, small_w))
+            prev_x = raw_points[-1]["centerX"] if raw_points else 0.5
+            prev_y = raw_points[-1]["centerY"] if raw_points else 0.42
+            cx, cy, detected = _detect_face_on_gray(
+                gray, small_w, small_h, frontal, profile, prev_x, prev_y
+            )
+            raw_points.append({
+                "t": round(idx * 2.0, 3),
+                "centerX": float(cx),
+                "centerY": float(cy),
+                "detected": detected,
+            })
+            idx += 1
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        proc.wait(timeout=10)
+    return raw_points
+
+
 def track_faces(video_path: str, output_path: str) -> None:
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -206,7 +303,7 @@ def track_faces(video_path: str, output_path: str) -> None:
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
-    duration = total_frames / fps if fps > 0 else 0.0
+    duration = total_frames / fps if (fps > 0 and total_frames > 0) else _probe_video_duration_ffprobe(video_path)
 
     frontal = None
     profile = None
@@ -220,46 +317,72 @@ def track_faces(video_path: str, output_path: str) -> None:
         if os.path.exists(profile_xml):
             profile = cascade_cls(profile_xml)
 
-    sample_interval_sec = 0.5
-    step = max(1, int(round(fps * sample_interval_sec)))
+    if duration < 900:
+        sample_interval_sec = 1.0
+    elif duration < 2700:
+        sample_interval_sec = 1.5
+    else:
+        sample_interval_sec = 2.0
+    if duration > 0:
+        sample_interval_sec = max(sample_interval_sec, duration / 900.0)
 
     raw_points = []
-    frame_idx = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        if frame_idx % step == 0:
-            t_sec = round(frame_idx / fps, 3)
-            faces = ()
-            if frontal is not None or profile is not None:
-                small_w = 480
-                scale = small_w / float(width)
-                small_h = max(1, int(round(height * scale)))
-                small = cv2.resize(frame, (small_w, small_h))
-                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-                if frontal is not None:
-                    faces = frontal.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
-                if len(faces) == 0 and profile is not None:
-                    faces = profile.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
-            else:
-                small_w, small_h = width, height
+    seek_stalled = False
+    if duration > 0:
+        sample_times = np.arange(0.0, duration, sample_interval_sec)
+        total_samples = max(1, len(sample_times))
+        last_pct = -10
+        prev_pos_msec = -1.0
+        stall_streak = 0
 
-            if len(faces) > 0:
-                # Pick largest detected speaker face
-                x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-                cx = (x + w / 2.0) / float(small_w)
-                cy = (y + h / 2.0) / float(small_h)
-                detected = True
+        for s_idx, t_sec in enumerate(sample_times):
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(t_sec) * 1000.0)
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+            pos_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+            if s_idx >= 2 and t_sec > 2.0 and pos_msec <= prev_pos_msec + 5.0:
+                stall_streak += 1
+                if stall_streak >= 2:
+                    seek_stalled = True
+                    break
             else:
-                cx = raw_points[-1]["centerX"] if raw_points else 0.5
-                cy = raw_points[-1]["centerY"] if raw_points else 0.42
-                detected = False
+                stall_streak = 0
+            prev_pos_msec = pos_msec
 
-            raw_points.append({"t": t_sec, "centerX": float(cx), "centerY": float(cy), "detected": detected})
-        frame_idx += 1
+            small_w = 480
+            scale = small_w / float(max(1, width))
+            small_h = max(1, int(round(height * scale)))
+            small = cv2.resize(frame, (small_w, small_h))
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            prev_x = raw_points[-1]["centerX"] if raw_points else 0.5
+            prev_y = raw_points[-1]["centerY"] if raw_points else 0.42
+            cx, cy, detected = _detect_face_on_gray(
+                gray, small_w, small_h, frontal, profile, prev_x, prev_y
+            )
+            raw_points.append({
+                "t": round(float(t_sec), 3),
+                "centerX": float(cx),
+                "centerY": float(cy),
+                "detected": detected,
+            })
+
+            pct = int(((s_idx + 1) / float(total_samples)) * 100)
+            if pct >= last_pct + 10:
+                last_pct = pct
+                print(
+                    json.dumps({
+                        "type": "progress",
+                        "percent": pct,
+                        "message": f"Tracking speaker framing ({pct}%)...",
+                    }),
+                    flush=True,
+                )
 
     cap.release()
+
+    if seek_stalled or not raw_points:
+        raw_points = _track_faces_ffmpeg_pipe(video_path, width, height, frontal, profile)
 
     if not raw_points:
         raw_points = [{"t": 0.0, "centerX": 0.5, "centerY": 0.45, "detected": False}]
@@ -685,7 +808,7 @@ def render_clip(args: argparse.Namespace) -> None:
         if not show_captions:
             if has_video and src_w > 0 and src_h > 0:
                 crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
-                base_chain = f"[0:v]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1"
+                base_chain = f"[0:v:0]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1"
                 if wm_info:
                     wm_path, wm_x, wm_y = wm_info
                     fc = f"{base_chain}[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
@@ -696,7 +819,7 @@ def render_clip(args: argparse.Namespace) -> None:
                         "-i", str(Path(args.input).resolve()),
                         "-i", str(wm_path),
                         "-filter_complex", fc,
-                        "-map", "[v]", "-map", "0:a",
+                        "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
@@ -709,6 +832,7 @@ def render_clip(args: argparse.Namespace) -> None:
                         "-t", f"{duration_sec:.3f}",
                         "-i", str(Path(args.input).resolve()),
                         "-vf", vf,
+                        "-map", "0:v:0", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
@@ -762,7 +886,7 @@ def render_clip(args: argparse.Namespace) -> None:
                 if wm_info:
                     wm_path, wm_x, wm_y = wm_info
                     fc = (
-                        f"[0:v]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1,"
+                        f"[0:v:0]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1,"
                         f"ass=captions.ass:fontsdir=fonts[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
                     cmd = [
@@ -772,7 +896,7 @@ def render_clip(args: argparse.Namespace) -> None:
                         "-i", str(Path(args.input).resolve()),
                         "-i", str(wm_path),
                         "-filter_complex", fc,
-                        "-map", "[v]", "-map", "0:a",
+                        "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
@@ -785,6 +909,7 @@ def render_clip(args: argparse.Namespace) -> None:
                         "-t", f"{duration_sec:.3f}",
                         "-i", str(Path(args.input).resolve()),
                         "-vf", vf,
+                        "-map", "0:v:0", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
@@ -838,7 +963,7 @@ def render_clip(args: argparse.Namespace) -> None:
                 if wm_info:
                     wm_path, wm_x, wm_y = wm_info
                     fc = (
-                        f"[0:v]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
+                        f"[0:v:0]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
                         f"[base][1:v]overlay=0:0:shortest=1[c];"
                         f"[c][2:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
@@ -850,14 +975,14 @@ def render_clip(args: argparse.Namespace) -> None:
                         "-f", "concat", "-safe", "0", "-i", str(concat_file),
                         "-i", str(wm_path),
                         "-filter_complex", fc,
-                        "-map", "[v]", "-map", "0:a",
+                        "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
                         str(render_target),
                     ]
                 else:
                     fc = (
-                        f"[0:v]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
+                        f"[0:v:0]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
                         f"[base][1:v]overlay=0:0:shortest=1[v]"
                     )
                     cmd = [
@@ -867,7 +992,7 @@ def render_clip(args: argparse.Namespace) -> None:
                         "-i", str(Path(args.input).resolve()),
                         "-f", "concat", "-safe", "0", "-i", str(concat_file),
                         "-filter_complex", fc,
-                        "-map", "[v]", "-map", "0:a",
+                        "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
                         str(render_target),
@@ -996,6 +1121,23 @@ def render_thumbnail(args: argparse.Namespace) -> None:
                     best_score = score
                     best_frame = frame
             cap.release()
+
+            if best_frame is None:
+                with tempfile.TemporaryDirectory(prefix="ambo_thumb_") as tmp_thumb:
+                    jpg_tmp = Path(tmp_thumb) / "frame.jpg"
+                    mid_sec = start_sec + dur_sec * 0.45
+                    proc = subprocess.run(
+                        [
+                            "ffmpeg", "-y",
+                            "-ss", f"{mid_sec:.2f}",
+                            "-i", str(Path(args.input).resolve()),
+                            "-frames:v", "1", "-q:v", "2",
+                            str(jpg_tmp),
+                        ],
+                        capture_output=True,
+                    )
+                    if proc.returncode == 0 and jpg_tmp.exists():
+                        best_frame = cv2.imread(str(jpg_tmp))
 
             if best_frame is not None:
                 crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)

@@ -170,7 +170,7 @@ export default function DashboardPage() {
 
   useEffect(() => {
     const hasActive = sermons.some((s) =>
-      ["queued", "transcribing", "generating", "processing_clips"].includes(s.status)
+      ["queued", "uploading", "transcribing", "generating", "processing_clips"].includes(s.status)
     );
     if (!hasActive) return;
     const t = setInterval(loadData, 2000);
@@ -540,6 +540,29 @@ export default function DashboardPage() {
                           </button>
                         </div>
                       </div>
+
+                      {["queued", "uploading", "transcribing", "generating", "processing_clips"].includes(
+                        s.status
+                      ) && (
+                        <div className="mt-2.5 pl-12">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[#4E6470]">
+                            <span className="truncate">{s.progressMessage || "Processing..."}</span>
+                            <span className="shrink-0 font-mono">{Math.max(4, s.progress)}%</span>
+                          </div>
+                          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[#F3F5F7]">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-[#002A3C] to-[#1D3519] transition-all duration-500"
+                              style={{ width: `${Math.max(5, Math.min(99, s.progress))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {(s.status === "error" || s.status === "failed") && s.errorMessage && (
+                        <p className="mt-2 pl-12 text-[11px] font-medium text-rose-700">
+                          {s.errorMessage}
+                        </p>
+                      )}
 
                       {s.searchMatches && s.searchMatches.length > 0 && (
                         <div className="mt-2.5 flex flex-wrap gap-2 pl-12">

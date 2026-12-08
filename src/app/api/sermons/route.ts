@@ -7,14 +7,27 @@ import { pipeline as streamPipeline } from "stream/promises";
 import { desc, eq, and } from "drizzle-orm";
 import { db, ensureDbInitialized } from "@/lib/db";
 import { clips, sermonAssets, sermons } from "@/lib/db/schema";
-import { ensureUserAiSettings, getCurrentUser } from "@/lib/auth";
-import { resumeInterruptedJobs, startSermonPipeline } from "@/lib/jobs/pipeline";
-import { getRendersDir, getUploadsDir, isDesktopMode, resolveStoredDataFilePath } from "@/lib/paths";
+import { getCurrentUser } from "@/lib/auth";
+import { resumeInterruptedJobs } from "@/lib/jobs/pipeline";
+import { getRendersDir, getRuntimeHomeDir, getUploadsDir, isDesktopMode } from "@/lib/paths";
+import { isPathWithinAllowedExportRoots } from "@/lib/local-export";
 import { checkRateLimit } from "@/lib/rate-limit";
-import { assertSafeDataPath, isValidUuid, logAuditEvent, safeErrorResponse } from "@/lib/security";
-
-const MAX_MEDIA_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
-const MAX_MANUSCRIPT_BYTES = 25 * 1024 * 1024; // 25 MB
+import {
+  ALLOWED_MANUSCRIPT_EXTENSIONS,
+  assertSafeDataPath,
+  assertSafeMediaReadPath,
+  isLocalLoopbackRequest,
+  isValidUuid,
+  logAuditEvent,
+  safeErrorResponse,
+} from "@/lib/security";
+import {
+  isMediaExtension,
+  MAX_MANUSCRIPT_BYTES,
+  normalizeTagList,
+  persistUploadedSermonRecord,
+  safeUploadFileName,
+} from "@/lib/sermons/upload-helper";
 
 function parseTagsJson(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -26,15 +39,6 @@ function parseTagsJson(raw: string | null | undefined): string[] {
   } catch {
     return [];
   }
-}
-
-function normalizeTagInput(raw: FormDataEntryValue | null): string[] {
-  if (!raw) return [];
-  return String(raw)
-    .split(",")
-    .map((s) => s.trim().slice(0, 32))
-    .filter(Boolean)
-    .slice(0, 12);
 }
 
 function makeSnippet(text: string, q: string, maxLen = 115): string {
@@ -225,37 +229,13 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
-  // Handle streaming/multipart upload or attach manuscript/media to existing sermon
+  // Handle zero-copy local/external-drive linking, local async copy, or streaming upload
   try {
     const user = await getCurrentUser();
     if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     ensureDbInitialized();
 
-    const formData = await req.formData();
-    const file = formData.get("file") as File | null;
-    const localFilePathRaw = formData.get("localFilePath")
-      ? String(formData.get("localFilePath")).trim()
-      : "";
-    const kind = String(formData.get("kind") || "auto"); // media | manuscript | auto
-    const attachToId = formData.get("sermonId") ? String(formData.get("sermonId")) : null;
-    const customTitle = formData.get("title") ? String(formData.get("title")).trim() : "";
-    const seriesName = formData.get("seriesName")
-      ? String(formData.get("seriesName")).trim().slice(0, 100)
-      : "";
-    const tags = normalizeTagInput(formData.get("tags"));
-
-    const useLocalCopy =
-      isDesktopMode() &&
-      localFilePathRaw.length > 0 &&
-      !localFilePathRaw.includes("\0") &&
-      fs.existsSync(localFilePathRaw) &&
-      fs.statSync(localFilePathRaw).isFile();
-
-    if (!file && !useLocalCopy) {
-      return NextResponse.json({ error: "No file provided." }, { status: 400 });
-    }
-
-    const rl = checkRateLimit(`upload:${user.id}`, 15, 15 * 60 * 1000);
+    const rl = checkRateLimit(`upload:${user.id}`, 30, 15 * 60 * 1000);
     if (!rl.allowed) {
       return NextResponse.json(
         { error: `Too many uploads. Wait ${rl.retryAfterSec}s.` },
@@ -263,131 +243,160 @@ export async function POST(req: Request) {
       );
     }
 
-    const originalName = useLocalCopy
-      ? path.basename(localFilePathRaw)
-      : file?.name || "sermon-upload";
-    const fileSize = useLocalCopy ? fs.statSync(localFilePathRaw).size : file!.size;
-    const ext = path.extname(originalName).toLowerCase();
-    const isMediaExt = [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".mp3", ".wav", ".m4a", ".mpeg", ".ogg", ".aac"].includes(ext);
-    const detectedKind = kind === "auto" ? (isMediaExt ? "media" : "manuscript") : kind;
+    const contentType = (req.headers.get("content-type") || "").toLowerCase();
+    let file: File | null = null;
+    let localFilePathRaw = "";
+    let kind = "auto";
+    let importMode: "link" | "copy" = "link";
+    let attachToId: string | null = null;
+    let customTitle = "";
+    let seriesName = "";
+    let tags: string[] = [];
 
-    const sizeLimit = detectedKind === "media" ? MAX_MEDIA_BYTES : MAX_MANUSCRIPT_BYTES;
-    if (fileSize > sizeLimit) {
-      return NextResponse.json(
-        {
-          error:
-            detectedKind === "media"
-              ? "Media file exceeds 2 GB maximum."
-              : "Manuscript file exceeds 25 MB maximum.",
-        },
-        { status: 413 }
-      );
+    if (contentType.includes("application/json")) {
+      const body = await req.json();
+      localFilePathRaw = body.localFilePath ? String(body.localFilePath).trim() : "";
+      kind = String(body.kind || "auto");
+      importMode = body.importMode === "copy" ? "copy" : "link";
+      attachToId = body.sermonId ? String(body.sermonId).trim() : null;
+      customTitle = body.title ? String(body.title).trim() : "";
+      seriesName = body.seriesName ? String(body.seriesName).trim().slice(0, 100) : "";
+      tags = normalizeTagList(body.tags);
+    } else {
+      const formData = await req.formData();
+      file = formData.get("file") as File | null;
+      localFilePathRaw = formData.get("localFilePath")
+        ? String(formData.get("localFilePath")).trim()
+        : "";
+      kind = String(formData.get("kind") || "auto");
+      importMode = String(formData.get("importMode") || "link") === "copy" ? "copy" : "link";
+      attachToId = formData.get("sermonId") ? String(formData.get("sermonId")).trim() : null;
+      customTitle = formData.get("title") ? String(formData.get("title")).trim() : "";
+      seriesName = formData.get("seriesName")
+        ? String(formData.get("seriesName")).trim().slice(0, 100)
+        : "";
+      tags = normalizeTagList(formData.get("tags"));
+    }
+
+    const allowLocalPath = isDesktopMode() || isLocalLoopbackRequest(req);
+    const hasLocalPath = allowLocalPath && localFilePathRaw.length > 0;
+
+    if (!file && !hasLocalPath) {
+      return NextResponse.json({ error: "No file provided." }, { status: 400 });
     }
 
     if (attachToId && !isValidUuid(attachToId)) {
       return NextResponse.json({ error: "Invalid sermon id." }, { status: 400 });
     }
 
+    const rawName = hasLocalPath ? path.basename(localFilePathRaw) : file?.name || "sermon-upload";
+    const ext = path.extname(rawName).toLowerCase();
+    const detectedKind: "media" | "manuscript" =
+      kind === "media" || kind === "manuscript"
+        ? kind
+        : isMediaExtension(ext)
+          ? "media"
+          : "manuscript";
+
+    let validatedLocalPath = "";
+    if (hasLocalPath) {
+      if (detectedKind === "media") {
+        try {
+          validatedLocalPath = assertSafeMediaReadPath(localFilePathRaw);
+        } catch (err) {
+          return NextResponse.json(
+            { error: err instanceof Error ? err.message : "Invalid media path." },
+            { status: 400 }
+          );
+        }
+      } else {
+        if (localFilePathRaw.includes("\0")) {
+          return NextResponse.json({ error: "Invalid file path." }, { status: 400 });
+        }
+        const home = getRuntimeHomeDir();
+        const expanded =
+          localFilePathRaw === "~"
+            ? home
+            : localFilePathRaw.startsWith("~/") || localFilePathRaw.startsWith("~\\")
+              ? path.join(home, localFilePathRaw.slice(2))
+              : localFilePathRaw;
+        const resolved = path.resolve(expanded);
+        let realResolved = resolved;
+        try {
+          realResolved = fs.realpathSync(resolved);
+        } catch {
+          return NextResponse.json({ error: "Manuscript file not accessible." }, { status: 400 });
+        }
+        if (
+          !isPathWithinAllowedExportRoots(resolved) ||
+          !isPathWithinAllowedExportRoots(realResolved) ||
+          !ALLOWED_MANUSCRIPT_EXTENSIONS.has(path.extname(resolved).toLowerCase()) ||
+          !fs.existsSync(realResolved) ||
+          !fs.statSync(realResolved).isFile()
+        ) {
+          return NextResponse.json({ error: "Manuscript file not accessible." }, { status: 400 });
+        }
+        validatedLocalPath = realResolved;
+      }
+    }
+
+    const originalName = hasLocalPath ? path.basename(validatedLocalPath) : rawName;
+    const fileSize = hasLocalPath ? fs.statSync(validatedLocalPath).size : file!.size;
+
+    if (detectedKind === "manuscript" && fileSize > MAX_MANUSCRIPT_BYTES) {
+      return NextResponse.json(
+        { error: "Manuscript file exceeds 25 MB maximum." },
+        { status: 413 }
+      );
+    }
+
     const sermonId = attachToId || crypto.randomUUID();
     const workDir = assertSafeDataPath(getUploadsDir(sermonId));
     fs.mkdirSync(workDir, { recursive: true });
 
-    const safeName = path.basename(originalName).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.bin";
-    const targetPath = assertSafeDataPath(path.join(workDir, `${detectedKind}_${safeName}`));
-    if (useLocalCopy) {
-      fs.copyFileSync(localFilePathRaw, targetPath);
-    } else if (file) {
-      const nodeStream = Readable.fromWeb(
-        file.stream() as unknown as import("stream/web").ReadableStream
-      );
-      await streamPipeline(nodeStream, fs.createWriteStream(targetPath));
-    }
+    let targetPath: string;
+    let storageMode: "linked" | "copied" = "copied";
 
-    const now = Date.now();
-    const cleanTitle =
-      customTitle ||
-      path
-        .basename(originalName, ext)
-        .replace(/[_-]+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim() ||
-      "Untitled Sermon";
-
-    if (attachToId) {
-      const existing = db
-        .select()
-        .from(sermons)
-        .where(and(eq(sermons.id, attachToId), eq(sermons.userId, user.id)))
-        .get();
-      if (!existing) {
-        return NextResponse.json({ error: "Sermon not found." }, { status: 404 });
-      }
-
-      const nextSourceType =
-        (detectedKind === "media" && resolveStoredDataFilePath(existing.manuscriptPath)) ||
-        (detectedKind === "manuscript" && resolveStoredDataFilePath(existing.mediaPath))
-          ? "both"
-          : detectedKind;
-
-      if (detectedKind === "media") {
-        db.update(sermons)
-          .set({
-            mediaPath: targetPath,
-            mediaMime: file?.type || "video/mp4",
-            mediaFileName: originalName,
-            sourceType: nextSourceType,
-            status: "queued",
-            progress: 5,
-            progressMessage: "Media attached — starting transcription...",
-            updatedAt: now,
-          })
-          .where(eq(sermons.id, sermonId))
-          .run();
+    if (hasLocalPath) {
+      if (detectedKind === "media" && importMode === "link") {
+        targetPath = validatedLocalPath;
+        storageMode = "linked";
       } else {
-        db.update(sermons)
-          .set({
-            manuscriptPath: targetPath,
-            manuscriptFileName: originalName,
-            manuscriptText: null,
-            sourceType: nextSourceType,
-            status: "queued",
-            progress: 5,
-            progressMessage: "Manuscript attached — reprocessing...",
-            updatedAt: now,
-          })
-          .where(eq(sermons.id, sermonId))
-          .run();
+        const safeName = safeUploadFileName(originalName);
+        targetPath = assertSafeDataPath(path.join(workDir, `${detectedKind}_${safeName}`));
+        await fs.promises.copyFile(validatedLocalPath, targetPath);
+        storageMode = "copied";
       }
     } else {
-      const userSettings = ensureUserAiSettings(user.id);
-      db.insert(sermons)
-        .values({
-          id: sermonId,
-          userId: user.id,
-          title: cleanTitle,
-          speaker: userSettings.defaultSpeaker || user.fullName || "",
-          topic: "Analyzing...",
-          seriesName,
-          tagsJson: JSON.stringify(tags),
-          sourceType: detectedKind,
-          status: "queued",
-          progress: 4,
-          progressMessage: "Upload complete — queued for processing...",
-          mediaPath: detectedKind === "media" ? targetPath : null,
-          mediaMime: detectedKind === "media" ? file?.type || "video/mp4" : null,
-          mediaFileName: detectedKind === "media" ? originalName : null,
-          manuscriptPath: detectedKind === "manuscript" ? targetPath : null,
-          manuscriptFileName: detectedKind === "manuscript" ? originalName : null,
-          isVideo: detectedKind === "media" && ![".mp3", ".wav", ".m4a", ".ogg", ".aac"].includes(ext) ? 1 : 0,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .run();
+      const safeName = safeUploadFileName(originalName);
+      targetPath = assertSafeDataPath(path.join(workDir, `${detectedKind}_${safeName}`));
+      const nodeStream = Readable.fromWeb(
+        file!.stream() as unknown as import("stream/web").ReadableStream
+      );
+      await streamPipeline(nodeStream, fs.createWriteStream(targetPath));
+      storageMode = "copied";
     }
 
-    startSermonPipeline(sermonId);
-    logAuditEvent(user.id, "sermon_uploaded", `${sermonId}:${detectedKind}`);
-    return NextResponse.json({ ok: true, sermonId });
+    const result = persistUploadedSermonRecord({
+      userId: user.id,
+      userFullName: user.fullName || "",
+      sermonId,
+      attachToId,
+      detectedKind,
+      targetPath,
+      originalName,
+      fileSize,
+      mimeType: file?.type || null,
+      storageMode,
+      customTitle,
+      seriesName,
+      tags,
+    });
+
+    if (!result.ok) {
+      return NextResponse.json({ error: result.error }, { status: result.status });
+    }
+    return NextResponse.json({ ok: true, sermonId: result.sermonId, storageMode });
   } catch (err) {
     return safeErrorResponse(err, "Upload could not be processed.");
   }

@@ -148,7 +148,12 @@ export async function GET(req: Request) {
         archive.file(tmpDbPath, { name: "amboai.db" });
         if (fs.existsSync(uploadsDir)) {
           archive.directory(uploadsDir, "uploads", (entry) => {
-            if (entry.name.endsWith("audio16k.wav") || entry.name.endsWith(".extracted.json")) {
+            if (
+              entry.name.endsWith("audio16k.wav") ||
+              entry.name.endsWith("preview_proxy.mp4") ||
+              entry.name.endsWith(".extracted.json") ||
+              entry.name.startsWith("_chunk_uploads")
+            ) {
               return false;
             }
             return entry;
