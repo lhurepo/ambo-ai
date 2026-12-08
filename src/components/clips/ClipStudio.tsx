@@ -2,23 +2,30 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
+  Copy,
   Download,
   Edit3,
   Film,
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  Merge,
   Pause,
   Play,
   Plus,
+  RefreshCw,
+  Scissors,
   Smile,
   Sparkles,
   Trash2,
   Type,
   Volume2,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -76,6 +83,7 @@ interface ClipStudioProps {
   onClipsChanged: () => void;
   onOpenTranscriptTab: () => void;
   onSegmentsUpdated?: (nextSegments: TranscriptSegment[], fullText: string) => void;
+  onFaceTrackUpdated?: (nextFaceTrack: FaceTrackData) => void;
 }
 
 const GARDEN_SWATCHES = [
@@ -97,6 +105,63 @@ function fmtMs(ms: number): string {
 
 function fmtClockSec(sec: number): string {
   return fmtMs(sec * 1000);
+}
+
+function parseTimeInputToSec(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const val = Number(trimmed);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  const parts = trimmed.split(":").map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return null;
+}
+
+function getClipRenderBadge(clip: ClipItem): {
+  label: string;
+  tone: string;
+  spinning?: boolean;
+} | null {
+  if (clip.renderStatus === "rendering") {
+    return {
+      label: "Rendering...",
+      tone: "bg-[#EBF4F7] text-[#002A3C] border-[#D5E1E6]",
+      spinning: true,
+    };
+  }
+  if (clip.renderStatus === "queued") {
+    return {
+      label: "Queued",
+      tone: "bg-[#EBF4F7] text-[#002A3C] border-[#D5E1E6]",
+    };
+  }
+  if (clip.renderStatus === "completed" && clip.renderedPath) {
+    return {
+      label: "Rendered",
+      tone: "bg-emerald-50 text-emerald-700 border-emerald-200",
+    };
+  }
+  if (clip.renderStatus === "pending" && clip.renderedPath) {
+    return {
+      label: "Needs re-render",
+      tone: "bg-amber-50 text-amber-800 border-amber-200",
+    };
+  }
+  if (clip.renderStatus === "error") {
+    return {
+      label: "Render failed",
+      tone: "bg-rose-50 text-rose-700 border-rose-200",
+    };
+  }
+  return null;
 }
 
 function SignalIcon({ type }: { type: string }) {
@@ -162,6 +227,7 @@ export function ClipStudio({
   onClipsChanged,
   onOpenTranscriptTab,
   onSegmentsUpdated,
+  onFaceTrackUpdated,
 }: ClipStudioProps) {
   const { success, error: toastError } = useToast();
   const [catFilter, setCatFilter] = useState("All");
@@ -185,8 +251,26 @@ export function ClipStudio({
     segIdx: number;
     wordIdx: number;
     value: string;
+    startSec: number;
+    endSec: number;
+    hasPrev: boolean;
+    hasNext: boolean;
+    segWordCount: number;
   } | null>(null);
+  const [joinNoSpace, setJoinNoSpace] = useState(false);
   const [savingWord, setSavingWord] = useState(false);
+
+  // Create custom clip modal, duplicate, re-track & background queue state
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createTitle, setCreateTitle] = useState("");
+  const [createStartStr, setCreateStartStr] = useState("0:00");
+  const [createEndStr, setCreateEndStr] = useState("0:30");
+  const [creatingCustom, setCreatingCustom] = useState(false);
+  const [duplicateExisting, setDuplicateExisting] = useState<ClipItem | null>(null);
+  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+  const [retracking, setRetracking] = useState(false);
+  const [queueingIds, setQueueingIds] = useState<Set<string>>(() => new Set());
+  const [queueingOutdated, setQueueingOutdated] = useState(false);
 
   // Batch selection & Cover JPG state
   const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([]);
@@ -261,14 +345,14 @@ export function ClipStudio({
       segIdx: number;
       wordIdx: number;
     }> = [];
-    segments.forEach((seg) => {
+    segments.forEach((seg, sIdx) => {
       (seg.words || []).forEach((w, wIdx) => {
         out.push({
           id: w.id,
           word: w.word,
           start: w.start,
           end: w.end,
-          segIdx: seg.id,
+          segIdx: sIdx,
           wordIdx: wIdx,
         });
       });
@@ -297,17 +381,38 @@ export function ClipStudio({
 
   const currentCenterX = useMemo(() => {
     if (!style.facialTracking || !faceTrack?.points?.length) return 50;
-    let closest = faceTrack.points[0];
-    let bestDiff = Math.abs(closest.t - playTimeSec);
-    for (const pt of faceTrack.points) {
-      const diff = Math.abs(pt.t - playTimeSec);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        closest = pt;
+    const pts = faceTrack.points;
+    let interpCx = pts[0].centerX || 0.5;
+    if (playTimeSec <= pts[0].t) {
+      interpCx = pts[0].centerX || 0.5;
+    } else if (playTimeSec >= pts[pts.length - 1].t) {
+      interpCx = pts[pts.length - 1].centerX || 0.5;
+    } else {
+      let lo = 0;
+      let hi = pts.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (pts[mid].t <= playTimeSec) lo = mid;
+        else hi = mid;
       }
+      const a = pts[lo];
+      const b = pts[hi];
+      const span = b.t - a.t;
+      const u = span > 1e-4 ? (playTimeSec - a.t) / span : 0;
+      interpCx = (a.centerX || 0.5) + ((b.centerX || 0.5) - (a.centerX || 0.5)) * u;
     }
-    return Math.round((closest.centerX || 0.5) * 100);
-  }, [style.facialTracking, faceTrack, playTimeSec]);
+
+    const srcRatio = (faceTrack.width || 16) / Math.max(1, faceTrack.height || 9);
+    const targetRatio =
+      style.aspectRatio === "9:16" ? 9 / 16 : style.aspectRatio === "1:1" ? 1 : 16 / 9;
+    if (srcRatio <= targetRatio * 1.01) {
+      return 50;
+    }
+    const cropWFrac = targetRatio / srcRatio;
+    const denom = Math.max(1e-4, 1 - cropWFrac);
+    const pct = ((interpCx - cropWFrac / 2) / denom) * 100;
+    return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
+  }, [style.facialTracking, style.aspectRatio, faceTrack, playTimeSec]);
 
   const persistStyle = async (next: CaptionSettings, applyToAll = false) => {
     setStyle(next);
@@ -370,18 +475,31 @@ export function ClipStudio({
     }
   };
 
-  const handleSaveCaptionWord = async () => {
+  const handleWordAction = async (
+    action: "update" | "split" | "merge_next" | "merge_prev" | "delete"
+  ) => {
     if (!editingWord) return;
     setSavingWord(true);
     try {
+      const payload: Record<string, unknown> = {
+        segmentIdx: editingWord.segIdx,
+        wordIdx: editingWord.wordIdx,
+        action,
+      };
+      if (action === "update") {
+        payload.newWord = editingWord.value;
+        payload.start = editingWord.startSec;
+        payload.end = editingWord.endSec;
+      } else if (action === "split") {
+        payload.newWord = editingWord.value;
+      } else if (action === "merge_next" || action === "merge_prev") {
+        payload.joinWithSpace = !joinNoSpace;
+      }
+
       const res = await fetch(`/api/sermons/${sermonId}/transcript/edit-word`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          segmentIdx: editingWord.segIdx,
-          wordIdx: editingWord.wordIdx,
-          newWord: editingWord.value,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Could not update caption word");
@@ -389,12 +507,182 @@ export function ClipStudio({
         onSegmentsUpdated(data.segments, data.transcriptText || "");
       }
       setEditingWord(null);
-      success("Caption word updated — ready to export.");
+      const actionMsg =
+        action === "split"
+          ? "Word split into separate captions."
+          : action === "merge_next" || action === "merge_prev"
+            ? "Words merged."
+            : action === "delete"
+              ? "Word removed from captions."
+              : "Caption word updated — ready to export.";
+      success(actionMsg);
       onClipsChanged();
     } catch (err) {
       toastError(err instanceof Error ? err.message : "Could not update word.");
     } finally {
       setSavingWord(false);
+    }
+  };
+
+  const openCreateModal = () => {
+    const maxDur = Math.max(10, durationSec || 180);
+    const s = Math.max(0, Math.min(maxDur - 2, Math.floor(playTimeSec)));
+    const e = Math.min(maxDur, Math.max(s + 1, s + 30));
+    setCreateTitle("");
+    setCreateStartStr(fmtClockSec(s));
+    setCreateEndStr(fmtClockSec(e));
+    setDuplicateExisting(null);
+    setCreateModalOpen(true);
+  };
+
+  const handleSubmitCreateClip = async (allowDuplicate = false) => {
+    const sSec = parseTimeInputToSec(createStartStr);
+    const eSec = parseTimeInputToSec(createEndStr);
+    if (sSec === null || eSec === null) {
+      toastError("Enter valid timestamps like 1:25 or 85.");
+      return;
+    }
+    const startMs = Math.max(0, Math.round(sSec * 1000));
+    const endMs = Math.max(startMs + 1000, Math.round(eSec * 1000));
+    if (eSec <= sSec) {
+      toastError("End time must be after start time.");
+      return;
+    }
+
+    setCreatingCustom(true);
+    try {
+      const matchingText = indexedWords
+        .filter((w) => w.end > startMs / 1000 && w.start < endMs / 1000)
+        .map((w) => w.word)
+        .join(" ")
+        .trim();
+
+      const res = await fetch(`/api/sermons/${sermonId}/clips`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: createTitle.trim() || undefined,
+          startMs,
+          endMs,
+          transcriptExcerpt: matchingText,
+          allowDuplicate,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not create clip");
+      if (data.duplicate && data.existingClip && !allowDuplicate) {
+        setDuplicateExisting(data.existingClip as ClipItem);
+        return;
+      }
+      setCreateModalOpen(false);
+      setDuplicateExisting(null);
+      if (data.clip?.id) {
+        onSelectClip(data.clip.id);
+      }
+      success("Custom clip created.");
+      onClipsChanged();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not create clip.");
+    } finally {
+      setCreatingCustom(false);
+    }
+  };
+
+  const handleDuplicateClip = async (clip: ClipItem) => {
+    setDuplicatingId(clip.id);
+    try {
+      const res = await fetch(`/api/clips/${clip.id}/duplicate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not duplicate clip");
+      onClipsChanged();
+      if (data.clip?.id) {
+        onSelectClip(data.clip.id);
+      }
+      success(`Duplicated "${clip.title}".`);
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not duplicate clip.");
+    } finally {
+      setDuplicatingId(null);
+    }
+  };
+
+  const handleQueueRender = async (clipId: string) => {
+    setQueueingIds((prev) => new Set(prev).add(clipId));
+    try {
+      const res = await fetch(`/api/clips/${clipId}/render`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ background: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not queue clip render");
+      success("Clip queued for background rendering.");
+      onClipsChanged();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not queue render.");
+    } finally {
+      setQueueingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(clipId);
+        return next;
+      });
+    }
+  };
+
+  const handleQueueOutdatedRenders = async () => {
+    setQueueingOutdated(true);
+    try {
+      const res = await fetch(`/api/sermons/${sermonId}/clips/render-queue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ onlyOutdated: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not queue outdated renders");
+      const cnt = Array.isArray(data.queuedIds) ? data.queuedIds.length : 0;
+      success(cnt > 0 ? `Queued ${cnt} clip${cnt === 1 ? "" : "s"} in background.` : "All clips up to date.");
+      onClipsChanged();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not queue renders.");
+    } finally {
+      setQueueingOutdated(false);
+    }
+  };
+
+  const handleDownloadClipCaptions = async (format: "srt" | "vtt") => {
+    if (!activeClip) return;
+    setSavedNotice(null);
+    try {
+      await downloadMediaEndpoint({
+        endpointUrl: `/api/clips/${activeClip.id}/captions?format=${format}`,
+        fileName: `${activeClip.title}.${format}`,
+        mimeType: format === "vtt" ? "text/vtt" : "application/x-subrip",
+        onSavedToFolder: (info) => setSavedNotice(info),
+      });
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not export clip captions.");
+    }
+  };
+
+  const handleRetrackSpeaker = async () => {
+    setRetracking(true);
+    try {
+      const res = await fetch(`/api/sermons/${sermonId}/retrack`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not re-track speaker");
+      if (data.faceTrack && onFaceTrackUpdated) {
+        onFaceTrackUpdated(data.faceTrack as FaceTrackData);
+      }
+      success("Speaker tracking updated across the video.");
+      onClipsChanged();
+    } catch (err) {
+      toastError(err instanceof Error ? err.message : "Could not re-track speaker.");
+    } finally {
+      setRetracking(false);
     }
   };
 
@@ -421,12 +709,14 @@ export function ClipStudio({
     setRenderingId(activeClip.id);
     setSavedNotice(null);
     try {
-      const res = await fetch(`/api/clips/${activeClip.id}/render`, { method: "POST" });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d.error || "Clip rendering failed");
+      if (!(activeClip.renderStatus === "completed" && activeClip.renderedPath)) {
+        const res = await fetch(`/api/clips/${activeClip.id}/render`, { method: "POST" });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          throw new Error(d.error || "Clip rendering failed");
+        }
+        onClipsChanged();
       }
-      onClipsChanged();
       await downloadMediaEndpoint({
         endpointUrl: `/api/clips/${activeClip.id}/download`,
         fileName: `${activeClip.title}.mp4`,
@@ -565,6 +855,34 @@ export function ClipStudio({
   const activeFont =
     FONT_OPTIONS.find((f) => f.id === style.typography) || FONT_OPTIONS[0];
 
+  const queuedCount = useMemo(
+    () => clips.filter((c) => c.renderStatus === "queued").length,
+    [clips]
+  );
+  const renderingCount = useMemo(
+    () => clips.filter((c) => c.renderStatus === "rendering").length,
+    [clips]
+  );
+  const outdatedCount = useMemo(
+    () =>
+      clips.filter(
+        (c) => (c.renderStatus === "pending" && Boolean(c.renderedPath)) || c.renderStatus === "error"
+      ).length,
+    [clips]
+  );
+
+  const createParsedPreview = useMemo(() => {
+    const sSec = parseTimeInputToSec(createStartStr);
+    const eSec = parseTimeInputToSec(createEndStr);
+    if (sSec === null || eSec === null || eSec <= sSec) return { valid: false, words: "", durSec: 0 };
+    const matched = indexedWords
+      .filter((w) => w.end > sSec && w.start < eSec)
+      .map((w) => w.word)
+      .join(" ")
+      .trim();
+    return { valid: true, words: matched, durSec: Math.max(1, Math.round(eSec - sSec)) };
+  }, [createStartStr, createEndStr, indexedWords]);
+
   const seekActiveClipTo = (targetSec: number) => {
     const el = videoRef.current;
     if (!el) return;
@@ -588,6 +906,102 @@ export function ClipStudio({
       setIsPlaying(false);
     }
   };
+
+  const shortcutCtxRef = useRef({
+    activeClip,
+    filteredClips,
+    playTimeSec,
+    durationSec,
+    blocked: false,
+    togglePlay,
+    handleTrimRange,
+    onSelectClip,
+    toastInfo: success,
+    toastErr: toastError,
+  });
+
+  shortcutCtxRef.current = {
+    activeClip,
+    filteredClips,
+    playTimeSec,
+    durationSec,
+    blocked: Boolean(deleteTarget || createModalOpen || renaming),
+    togglePlay,
+    handleTrimRange,
+    onSelectClip,
+    toastInfo: success,
+    toastErr: toastError,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ctx = shortcutCtxRef.current;
+      if (!ctx.activeClip || ctx.blocked) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tgt = e.target as HTMLElement | null;
+      if (
+        tgt &&
+        (tgt.tagName === "INPUT" ||
+          tgt.tagName === "TEXTAREA" ||
+          tgt.tagName === "SELECT" ||
+          tgt.isContentEditable)
+      ) {
+        return;
+      }
+
+      const key = e.key;
+      const el = videoRef.current;
+      if (key === " " || key === "k" || key === "K") {
+        e.preventDefault();
+        ctx.togglePlay();
+      } else if (key === "ArrowLeft" || key === "j" || key === "J") {
+        e.preventDefault();
+        const delta = e.shiftKey ? 0.5 : 2.0;
+        const maxDur = Math.max(ctx.durationSec || 0, ctx.activeClip.endMs / 1000);
+        const nextSec = Math.max(0, Math.min(maxDur, ctx.playTimeSec - delta));
+        if (el) el.currentTime = nextSec;
+        setPlayTimeSec(nextSec);
+      } else if (key === "ArrowRight" || key === "l" || key === "L") {
+        e.preventDefault();
+        const delta = e.shiftKey ? 0.5 : 2.0;
+        const maxDur = Math.max(ctx.durationSec || 0, ctx.activeClip.endMs / 1000);
+        const nextSec = Math.max(0, Math.min(maxDur, ctx.playTimeSec + delta));
+        if (el) el.currentTime = nextSec;
+        setPlayTimeSec(nextSec);
+      } else if (key === "i" || key === "I") {
+        e.preventDefault();
+        const nextStartMs = Math.max(0, Math.round(ctx.playTimeSec * 1000));
+        if (nextStartMs >= ctx.activeClip.endMs - 1000) {
+          ctx.toastErr("Playhead must be at least 1s before clip end.");
+          return;
+        }
+        void ctx.handleTrimRange(nextStartMs, ctx.activeClip.endMs);
+        ctx.toastInfo(`Start set to ${fmtMs(nextStartMs)}.`);
+      } else if (key === "o" || key === "O") {
+        e.preventDefault();
+        const nextEndMs = Math.round(ctx.playTimeSec * 1000);
+        if (nextEndMs <= ctx.activeClip.startMs + 1000) {
+          ctx.toastErr("Playhead must be at least 1s after clip start.");
+          return;
+        }
+        void ctx.handleTrimRange(ctx.activeClip.startMs, nextEndMs);
+        ctx.toastInfo(`End set to ${fmtMs(nextEndMs)}.`);
+      } else if (key === "[" || key === "]") {
+        if (ctx.filteredClips.length <= 1) return;
+        e.preventDefault();
+        const idx = ctx.filteredClips.findIndex((c) => c.id === ctx.activeClip!.id);
+        if (idx === -1) return;
+        const nextIdx =
+          key === "["
+            ? (idx - 1 + ctx.filteredClips.length) % ctx.filteredClips.length
+            : (idx + 1) % ctx.filteredClips.length;
+        ctx.onSelectClip(ctx.filteredClips[nextIdx].id);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const frameAspectCls =
     style.aspectRatio === "1:1"
@@ -652,12 +1066,27 @@ export function ClipStudio({
           )}
           <button
             type="button"
-            onClick={onOpenTranscriptTab}
+            onClick={openCreateModal}
             className="inline-flex items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-3 py-1.5 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7]"
           >
             <Plus className="h-3.5 w-3.5 text-[#4E6470]" aria-hidden="true" />
             Create clip
           </button>
+          {outdatedCount > 0 && (
+            <button
+              type="button"
+              disabled={queueingOutdated}
+              onClick={handleQueueOutdatedRenders}
+              className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+            >
+              {queueingOutdated ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              Queue outdated ({outdatedCount})
+            </button>
+          )}
           <button
             type="button"
             disabled={findingMore}
@@ -734,6 +1163,16 @@ export function ClipStudio({
         </div>
       )}
 
+      {(queuedCount > 0 || renderingCount > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D5E1E6] bg-[#EBF4F7] px-4 py-2 text-xs text-[#002A3C]">
+          <span className="inline-flex items-center gap-2 font-medium">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            Background render queue active: {renderingCount} rendering
+            {queuedCount > 0 ? ` · ${queuedCount} queued` : ""} — you can keep editing other clips.
+          </span>
+        </div>
+      )}
+
       {clips.length === 0 ? (
         <div className="rounded-2xl border border-[#E5EAEF] bg-white p-10 text-center">
           <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-[#EBF4F7] text-[#002A3C]">
@@ -741,8 +1180,25 @@ export function ClipStudio({
           </div>
           <h3 className="mt-3 text-base font-semibold text-[#0D1F28]">No clips yet</h3>
           <p className="mt-1 text-xs text-[#4E6470]">
-            Highlight text in the Transcript tab to create a clip, or click Find more clips.
+            Create a custom clip by timestamp, highlight text in the Transcript tab, or click Find more clips.
           </p>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#002A3C] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0B435B]"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Create custom clip
+            </button>
+            <button
+              type="button"
+              onClick={onOpenTranscriptTab}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-4 py-1.5 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7]"
+            >
+              Open Transcript
+            </button>
+          </div>
         </div>
       ) : (
         <div className="space-y-4">
@@ -874,6 +1330,23 @@ export function ClipStudio({
                       )}
                       <button
                         type="button"
+                        disabled={duplicatingId === c.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDuplicateClip(c);
+                        }}
+                        title={`Duplicate ${c.title}`}
+                        aria-label={`Duplicate ${c.title}`}
+                        className="rounded p-1 text-[#70848F] hover:text-[#002A3C] disabled:opacity-50"
+                      >
+                        {duplicatingId === c.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           setDeleteTarget(c);
@@ -885,6 +1358,24 @@ export function ClipStudio({
                       </button>
                     </div>
                   </div>
+
+                  {(() => {
+                    const badge = getClipRenderBadge(c);
+                    if (!badge) return null;
+                    return (
+                      <div className="mt-1.5 flex items-center">
+                        <span
+                          title={c.renderStatus === "error" && c.renderError ? c.renderError : undefined}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${badge.tone}`}
+                        >
+                          {badge.spinning && (
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+                          )}
+                          {badge.label}
+                        </span>
+                      </div>
+                    );
+                  })()}
 
                   {/* Mini position bar */}
                   <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-[#E5EAEF]">
@@ -973,9 +1464,24 @@ export function ClipStudio({
                         type="button"
                         onClick={() => setRenaming(true)}
                         aria-label="Rename clip"
+                        title="Rename clip"
                         className="text-[#70848F] hover:text-[#0D1F28]"
                       >
                         <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={duplicatingId === activeClip.id}
+                        onClick={() => void handleDuplicateClip(activeClip)}
+                        aria-label="Duplicate clip"
+                        title="Duplicate clip (e.g. for another aspect ratio)"
+                        className="text-[#70848F] hover:text-[#002A3C] disabled:opacity-50"
+                      >
+                        {duplicatingId === activeClip.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
                       </button>
                     </div>
                   )}
@@ -993,7 +1499,9 @@ export function ClipStudio({
                       src={mediaUrl}
                       playsInline
                       onEnded={() => setIsPlaying(false)}
-                      className="h-full w-full object-cover transition-[object-position] duration-300"
+                      className={`h-full w-full object-cover ${
+                        isPlaying ? "" : "transition-[object-position] duration-150"
+                      }`}
                       style={{ objectPosition: `${currentCenterX}% 45%` }}
                     />
                   ) : (
@@ -1018,7 +1526,7 @@ export function ClipStudio({
                     />
                   )}
 
-                  {captionsVisible && (
+                  {captionsVisible && activeChunk.length > 0 && (
                     <div
                       className={`pointer-events-none absolute inset-x-3 flex justify-center ${
                         style.position === "top"
@@ -1182,45 +1690,240 @@ export function ClipStudio({
                         Click any word to fix spelling before exporting your MP4:
                       </p>
                       <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto text-xs">
-                        {clipWords.map((w) => (
-                          <button
-                            key={w.id}
-                            type="button"
-                            onClick={() =>
-                              setEditingWord({
-                                segIdx: w.segIdx,
-                                wordIdx: w.wordIdx,
-                                value: w.word,
-                              })
-                            }
-                            className="rounded border border-[#E5EAEF] bg-white px-1.5 py-0.5 text-[#0D1F28] hover:border-[#002A3C]"
-                          >
-                            {w.word}
-                          </button>
-                        ))}
+                        {clipWords.map((w, idxInClip) => {
+                          const segWords = segments[w.segIdx]?.words || [];
+                          const isSelected =
+                            editingWord?.segIdx === w.segIdx && editingWord?.wordIdx === w.wordIdx;
+                          return (
+                            <button
+                              key={`${w.id}-${idxInClip}`}
+                              type="button"
+                              onClick={() =>
+                                setEditingWord({
+                                  segIdx: w.segIdx,
+                                  wordIdx: w.wordIdx,
+                                  value: w.word,
+                                  startSec: w.start,
+                                  endSec: w.end,
+                                  hasPrev: w.wordIdx > 0,
+                                  hasNext: w.wordIdx < segWords.length - 1,
+                                  segWordCount: segWords.length,
+                                })
+                              }
+                              className={`rounded border px-1.5 py-0.5 text-[#0D1F28] transition ${
+                                isSelected
+                                  ? "border-[#002A3C] bg-[#EBF4F7] font-semibold"
+                                  : "border-[#E5EAEF] bg-white hover:border-[#002A3C]"
+                              }`}
+                            >
+                              {w.word}
+                            </button>
+                          );
+                        })}
                       </div>
                       {editingWord && (
-                        <div className="mt-2 flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            value={editingWord.value}
-                            onChange={(e) =>
-                              setEditingWord({ ...editingWord, value: e.target.value })
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") handleSaveCaptionWord();
-                            }}
-                            aria-label="Edit caption word"
-                            className="flex-1 rounded-lg border border-[#D5E1E6] bg-white px-2.5 py-1 text-xs text-[#0D1F28]"
-                          />
-                          <button
-                            type="button"
-                            disabled={savingWord}
-                            onClick={handleSaveCaptionWord}
-                            className="rounded-full bg-[#002A3C] px-3 py-1 text-xs font-medium text-white"
-                          >
-                            {savingWord ? "..." : "Save"}
-                          </button>
+                        <div className="mt-2.5 space-y-2 rounded-xl border border-[#D5E1E6] bg-white p-2.5 text-xs">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={editingWord.value}
+                              onChange={(e) =>
+                                setEditingWord({ ...editingWord, value: e.target.value })
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void handleWordAction("update");
+                                if (e.key === "Escape") setEditingWord(null);
+                              }}
+                              aria-label="Edit caption word"
+                              className="min-w-[140px] flex-1 rounded-lg border border-[#D5E1E6] bg-[#FAFBFD] px-2.5 py-1 text-xs text-[#0D1F28] focus:bg-white focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                seekActiveClipTo(
+                                  Math.max(activeClip.startMs / 1000, editingWord.startSec - 0.15)
+                                )
+                              }
+                              title="Preview word in video"
+                              className="inline-flex items-center gap-1 rounded-full border border-[#D5E1E6] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0D1F28] hover:bg-[#F3F5F7]"
+                            >
+                              <Play className="h-3 w-3" aria-hidden="true" />
+                              Preview
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingWord}
+                              onClick={() => void handleWordAction("update")}
+                              className="rounded-full bg-[#002A3C] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0B435B] disabled:opacity-60"
+                            >
+                              {savingWord ? "..." : "Save"}
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] font-medium text-[#4E6470]">Start</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingWord({
+                                    ...editingWord,
+                                    startSec: Math.max(0, Number((editingWord.startSec - 0.1).toFixed(2))),
+                                  })
+                                }
+                                className="rounded border border-[#E5EAEF] bg-[#FAFBFD] px-1.5 py-0.5 text-[10px] hover:bg-[#F3F5F7]"
+                              >
+                                -0.1
+                              </button>
+                              <input
+                                type="number"
+                                step={0.05}
+                                min={0}
+                                value={editingWord.startSec}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v >= 0) {
+                                    setEditingWord({ ...editingWord, startSec: v });
+                                  }
+                                }}
+                                aria-label="Word start time in seconds"
+                                className="w-16 rounded border border-[#E5EAEF] bg-[#FAFBFD] px-1.5 py-0.5 font-mono text-[11px] text-[#0D1F28]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingWord({
+                                    ...editingWord,
+                                    startSec: Number(
+                                      Math.min(
+                                        editingWord.endSec - 0.05,
+                                        editingWord.startSec + 0.1
+                                      ).toFixed(2)
+                                    ),
+                                  })
+                                }
+                                className="rounded border border-[#E5EAEF] bg-[#FAFBFD] px-1.5 py-0.5 text-[10px] hover:bg-[#F3F5F7]"
+                              >
+                                +0.1
+                              </button>
+                            </div>
+
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] font-medium text-[#4E6470]">End</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingWord({
+                                    ...editingWord,
+                                    endSec: Number(
+                                      Math.max(
+                                        editingWord.startSec + 0.05,
+                                        editingWord.endSec - 0.1
+                                      ).toFixed(2)
+                                    ),
+                                  })
+                                }
+                                className="rounded border border-[#E5EAEF] bg-[#FAFBFD] px-1.5 py-0.5 text-[10px] hover:bg-[#F3F5F7]"
+                              >
+                                -0.1
+                              </button>
+                              <input
+                                type="number"
+                                step={0.05}
+                                min={0.05}
+                                value={editingWord.endSec}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v) && v > editingWord.startSec) {
+                                    setEditingWord({ ...editingWord, endSec: v });
+                                  }
+                                }}
+                                aria-label="Word end time in seconds"
+                                className="w-16 rounded border border-[#E5EAEF] bg-[#FAFBFD] px-1.5 py-0.5 font-mono text-[11px] text-[#0D1F28]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingWord({
+                                    ...editingWord,
+                                    endSec: Number((editingWord.endSec + 0.1).toFixed(2)),
+                                  })
+                                }
+                                className="rounded border border-[#E5EAEF] bg-[#FAFBFD] px-1.5 py-0.5 text-[10px] hover:bg-[#F3F5F7]"
+                              >
+                                +0.1
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EDF1F4] pt-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={
+                                  savingWord || editingWord.value.trim().split(/\s+/).filter(Boolean).length < 2
+                                }
+                                onClick={() => void handleWordAction("split")}
+                                title="Type a space between words above, then click Split"
+                                className="inline-flex items-center gap-1 rounded-full border border-[#D5E1E6] bg-[#FAFBFD] px-2.5 py-1 text-[10px] font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-45"
+                              >
+                                <Scissors className="h-3 w-3" aria-hidden="true" />
+                                Split
+                              </button>
+                              {editingWord.hasPrev && (
+                                <button
+                                  type="button"
+                                  disabled={savingWord}
+                                  onClick={() => void handleWordAction("merge_prev")}
+                                  className="inline-flex items-center gap-1 rounded-full border border-[#D5E1E6] bg-[#FAFBFD] px-2.5 py-1 text-[10px] font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-45"
+                                >
+                                  <Merge className="h-3 w-3" aria-hidden="true" />
+                                  Merge Prev
+                                </button>
+                              )}
+                              {editingWord.hasNext && (
+                                <button
+                                  type="button"
+                                  disabled={savingWord}
+                                  onClick={() => void handleWordAction("merge_next")}
+                                  className="inline-flex items-center gap-1 rounded-full border border-[#D5E1E6] bg-[#FAFBFD] px-2.5 py-1 text-[10px] font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-45"
+                                >
+                                  <Merge className="h-3 w-3" aria-hidden="true" />
+                                  Merge Next
+                                </button>
+                              )}
+                              {(editingWord.hasPrev || editingWord.hasNext) && (
+                                <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-[#4E6470]">
+                                  <input
+                                    type="checkbox"
+                                    checked={joinNoSpace}
+                                    onChange={(e) => setJoinNoSpace(e.target.checked)}
+                                    className="accent-[#1D3519]"
+                                  />
+                                  No space
+                                </label>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {editingWord.segWordCount > 1 && (
+                                <button
+                                  type="button"
+                                  disabled={savingWord}
+                                  onClick={() => void handleWordAction("delete")}
+                                  className="rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[10px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                                >
+                                  Delete
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setEditingWord(null)}
+                                className="rounded-full px-2 py-1 text-[10px] text-[#4E6470] hover:text-[#0D1F28]"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1289,22 +1992,55 @@ export function ClipStudio({
                   </div>
                 </div>
 
-                <div className="mt-4 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="mt-4 grid w-full grid-cols-1 gap-2 sm:grid-cols-3">
                   <button
                     type="button"
-                    disabled={renderingId === activeClip.id}
+                    disabled={
+                      renderingId === activeClip.id ||
+                      activeClip.renderStatus === "rendering" ||
+                      activeClip.renderStatus === "queued"
+                    }
                     onClick={handleRenderAndDownload}
                     className="flex items-center justify-center gap-2 rounded-full bg-[#002A3C] py-2.5 text-xs font-medium text-white transition hover:bg-[#0B435B] disabled:opacity-60"
                   >
-                    {renderingId === activeClip.id ? (
+                    {renderingId === activeClip.id || activeClip.renderStatus === "rendering" ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                        Rendering {style.aspectRatio}...
+                        Rendering...
+                      </>
+                    ) : activeClip.renderStatus === "completed" && activeClip.renderedPath ? (
+                      <>
+                        <Download className="h-4 w-4" aria-hidden="true" />
+                        Download MP4
                       </>
                     ) : (
                       <>
                         <Download className="h-4 w-4" aria-hidden="true" />
                         Export MP4
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      queueingIds.has(activeClip.id) ||
+                      activeClip.renderStatus === "rendering" ||
+                      activeClip.renderStatus === "queued" ||
+                      (activeClip.renderStatus === "completed" && Boolean(activeClip.renderedPath))
+                    }
+                    onClick={() => void handleQueueRender(activeClip.id)}
+                    title="Render in background while you continue editing other clips"
+                    className="flex items-center justify-center gap-1.5 rounded-full border border-[#D5E1E6] bg-[#EBF4F7] py-2.5 text-xs font-medium text-[#002A3C] transition hover:bg-[#DDECF1] disabled:opacity-50"
+                  >
+                    {queueingIds.has(activeClip.id) || activeClip.renderStatus === "queued" ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        Queued
+                      </>
+                    ) : (
+                      <>
+                        <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                        Queue Render
                       </>
                     )}
                   </button>
@@ -1322,18 +2058,34 @@ export function ClipStudio({
                     ) : (
                       <>
                         <ImageIcon className="h-4 w-4 text-[#1D3519]" aria-hidden="true" />
-                        Export Cover JPG
+                        Cover JPG
                       </>
                     )}
                   </button>
                 </div>
-                {activeClip.renderStatus === "completed" && (
-                  <div className="mt-2 flex flex-wrap items-center gap-3">
-                    <p className="inline-flex items-center gap-1 text-xs text-emerald-700">
-                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      MP4 saved locally
-                    </p>
-                    {activeClip.renderedPath && (
+
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(() => {
+                      const badge = getClipRenderBadge(activeClip);
+                      if (!badge) return null;
+                      return (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.tone}`}
+                        >
+                          {badge.spinning ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : activeClip.renderStatus === "completed" ? (
+                            <Check className="h-3 w-3" aria-hidden="true" />
+                          ) : activeClip.renderStatus === "error" ||
+                            (activeClip.renderStatus === "pending" && activeClip.renderedPath) ? (
+                            <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                          ) : null}
+                          {activeClip.renderStatus === "completed" ? "MP4 saved locally" : badge.label}
+                        </span>
+                      );
+                    })()}
+                    {activeClip.renderStatus === "completed" && activeClip.renderedPath && (
                       <button
                         type="button"
                         onClick={() => void revealPathInFinder(activeClip.renderedPath!)}
@@ -1343,8 +2095,37 @@ export function ClipStudio({
                         Reveal MP4
                       </button>
                     )}
+                    {activeClip.renderStatus === "error" && activeClip.renderError && (
+                      <span className="max-w-xs truncate text-[11px] text-rose-700" title={activeClip.renderError}>
+                        {activeClip.renderError}
+                      </span>
+                    )}
                   </div>
-                )}
+
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-[#70848F]">Clip captions:</span>
+                    <button
+                      type="button"
+                      disabled={clipWords.length === 0 && !activeClip.transcriptExcerpt.trim()}
+                      onClick={() => void handleDownloadClipCaptions("srt")}
+                      title="Export clip .SRT shifted to 00:00"
+                      className="inline-flex items-center gap-1 rounded-full border border-[#D5E1E6] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-45"
+                    >
+                      <Download className="h-3 w-3 text-[#4E6470]" aria-hidden="true" />
+                      .SRT
+                    </button>
+                    <button
+                      type="button"
+                      disabled={clipWords.length === 0 && !activeClip.transcriptExcerpt.trim()}
+                      onClick={() => void handleDownloadClipCaptions("vtt")}
+                      title="Export clip .VTT shifted to 00:00"
+                      className="inline-flex items-center gap-1 rounded-full border border-[#D5E1E6] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#0D1F28] hover:bg-[#F3F5F7] disabled:opacity-45"
+                    >
+                      <Download className="h-3 w-3 text-[#4E6470]" aria-hidden="true" />
+                      .VTT
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -1539,6 +2320,37 @@ export function ClipStudio({
                   />
                 </div>
 
+                {style.facialTracking && isVideo && !mediaMissingExternal && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] px-3 py-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-medium text-[#0D1F28]">Fixed-camera speaker tracking</p>
+                      <p className="text-[11px] text-[#4E6470]">
+                        {faceTrack?.trackerVersion === 2
+                          ? "Active speaker framing ready (v2)"
+                          : "Re-scan video with improved speaker tracking"}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={retracking}
+                      onClick={() => void handleRetrackSpeaker()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#D5E1E6] bg-white px-3 py-1 text-[11px] font-medium text-[#002A3C] hover:bg-[#F3F5F7] disabled:opacity-60"
+                    >
+                      {retracking ? (
+                        <>
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          Tracking...
+                        </>
+                      ) : (
+                        <>
+                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                          Re-track speaker
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+
                 {style.showWatermark && (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] px-3 py-2 text-xs">
                     <span className="font-medium text-[#4E6470]">Watermark corner</span>
@@ -1671,6 +2483,211 @@ export function ClipStudio({
                 )}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {createModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-custom-clip-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[#E5EAEF] bg-white p-5 shadow-xl">
+            <div className="flex items-center justify-between gap-2 border-b border-[#EDF1F4] pb-3">
+              <h3 id="create-custom-clip-title" className="text-base font-semibold text-[#0D1F28]">
+                Create Custom Clip
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCreateModalOpen(false)}
+                aria-label="Close modal"
+                className="rounded-full p-1 text-[#70848F] hover:bg-[#F3F5F7] hover:text-[#0D1F28]"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3 text-xs">
+              <div>
+                <label htmlFor="custom-clip-title" className="block font-medium text-[#4E6470]">
+                  Clip Title (optional)
+                </label>
+                <input
+                  id="custom-clip-title"
+                  type="text"
+                  value={createTitle}
+                  onChange={(e) => setCreateTitle(e.target.value)}
+                  placeholder="e.g. Opening Illustration or Worship Moment"
+                  className="mt-1 w-full rounded-xl border border-[#D5E1E6] bg-[#FAFBFD] px-3 py-2 text-[#0D1F28] focus:border-[#002A3C] focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="custom-clip-start" className="font-medium text-[#4E6470]">
+                      Start (MM:SS or sec)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreateStartStr(fmtClockSec(Math.floor(playTimeSec)));
+                        setDuplicateExisting(null);
+                      }}
+                      className="text-[11px] font-medium text-[#002A3C] hover:underline"
+                    >
+                      Use playhead
+                    </button>
+                  </div>
+                  <input
+                    id="custom-clip-start"
+                    type="text"
+                    value={createStartStr}
+                    onChange={(e) => {
+                      setCreateStartStr(e.target.value);
+                      setDuplicateExisting(null);
+                    }}
+                    className="mt-1 w-full rounded-xl border border-[#D5E1E6] bg-[#FAFBFD] px-3 py-2 font-mono text-[#0D1F28] focus:border-[#002A3C] focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="custom-clip-end" className="font-medium text-[#4E6470]">
+                      End (MM:SS or sec)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreateEndStr(fmtClockSec(Math.ceil(playTimeSec)));
+                        setDuplicateExisting(null);
+                      }}
+                      className="text-[11px] font-medium text-[#002A3C] hover:underline"
+                    >
+                      Use playhead
+                    </button>
+                  </div>
+                  <input
+                    id="custom-clip-end"
+                    type="text"
+                    value={createEndStr}
+                    onChange={(e) => {
+                      setCreateEndStr(e.target.value);
+                      setDuplicateExisting(null);
+                    }}
+                    className="mt-1 w-full rounded-xl border border-[#D5E1E6] bg-[#FAFBFD] px-3 py-2 font-mono text-[#0D1F28] focus:border-[#002A3C] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[#70848F]">Quick length:</span>
+                  {[15, 30, 45, 60].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        const s = parseTimeInputToSec(createStartStr) ?? 0;
+                        const maxDur = Math.max(s + 1, durationSec || s + 60);
+                        setCreateEndStr(fmtClockSec(Math.min(maxDur, Math.round(s + sec))));
+                        setDuplicateExisting(null);
+                      }}
+                      className="rounded-full border border-[#D5E1E6] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#0D1F28] hover:bg-[#F3F5F7]"
+                    >
+                      +{sec}s
+                    </button>
+                  ))}
+                </div>
+                {createParsedPreview.valid && (
+                  <span className="font-mono text-[11px] text-[#4E6470]">
+                    {createParsedPreview.durSec}s clip
+                  </span>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-[#EDF1F4] bg-[#FAFBFD] p-3">
+                <p className="text-[11px] font-medium text-[#4E6470]">
+                  Matched captions in range:
+                </p>
+                {createParsedPreview.valid ? (
+                  createParsedPreview.words ? (
+                    <p className="mt-1 line-clamp-3 text-xs leading-relaxed text-[#0D1F28]">
+                      {createParsedPreview.words}
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-[11px] text-[#4E6470]">
+                      No spoken words in this range — clip will render cleanly without captions (great for music or reaction moments).
+                    </p>
+                  )
+                ) : (
+                  <p className="mt-1 text-[11px] text-rose-700">
+                    Enter a valid end time after the start time.
+                  </p>
+                )}
+              </div>
+
+              {duplicateExisting && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                  <p className="font-medium">
+                    A clip (&ldquo;{duplicateExisting.title}&rdquo;) already covers this timeframe.
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectClip(duplicateExisting.id);
+                        setCreateModalOpen(false);
+                        setDuplicateExisting(null);
+                      }}
+                      className="rounded-full bg-[#002A3C] px-3 py-1 text-[11px] font-medium text-white"
+                    >
+                      Open existing
+                    </button>
+                    <button
+                      type="button"
+                      disabled={creatingCustom}
+                      onClick={() => void handleSubmitCreateClip(true)}
+                      className="rounded-full border border-amber-300 bg-white px-3 py-1 text-[11px] font-medium text-amber-900"
+                    >
+                      Create anyway
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between border-t border-[#EDF1F4] pt-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreateModalOpen(false);
+                    onOpenTranscriptTab();
+                  }}
+                  className="text-[11px] font-medium text-[#002A3C] hover:underline"
+                >
+                  Or highlight words in Transcript tab
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCreateModalOpen(false)}
+                    className="rounded-full border border-[#D5E1E6] bg-white px-3.5 py-1.5 text-xs font-medium text-[#0D1F28] hover:bg-[#F3F5F7]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={creatingCustom || !createParsedPreview.valid}
+                    onClick={() => void handleSubmitCreateClip(false)}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#1D3519] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#274622] disabled:opacity-50"
+                  >
+                    {creatingCustom && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                    Create clip
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       )}

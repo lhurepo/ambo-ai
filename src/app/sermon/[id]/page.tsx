@@ -202,8 +202,16 @@ export default function SermonWorkspacePage() {
     loadSermon();
   }, [loadSermon]);
 
+  const hasActiveClipRender = clips.some(
+    (c) => c.renderStatus === "queued" || c.renderStatus === "rendering"
+  );
+  const sermonStatus = sermon?.status;
+
   useEffect(() => {
-    if (!sermon || sermon.status === "completed" || sermon.status === "error") {
+    const isSermonActive = Boolean(
+      sermonStatus && sermonStatus !== "completed" && sermonStatus !== "error"
+    );
+    if (!sermonStatus || (!isSermonActive && !hasActiveClipRender)) {
       setStreamConnected(false);
       return;
     }
@@ -230,6 +238,23 @@ export default function SermonWorkspacePage() {
             loadSermon();
           }
         } else if (msg.type === "clip") {
+          if (msg.clipId && msg.renderStatus) {
+            setClips((prev) =>
+              prev.map((c) =>
+                c.id === msg.clipId
+                  ? {
+                      ...c,
+                      renderStatus: msg.renderStatus,
+                      renderError: msg.error ?? (msg.renderStatus === "error" ? c.renderError : null),
+                    }
+                  : c
+              )
+            );
+          }
+          if (msg.renderStatus === "completed" || msg.renderStatus === "error" || !msg.renderStatus) {
+            loadSermon();
+          }
+        } else if (msg.type === "face_track") {
           loadSermon();
         }
       } catch {}
@@ -240,7 +265,7 @@ export default function SermonWorkspacePage() {
       es.close();
       clearInterval(fallbackPoll);
     };
-  }, [sermon?.status, sermonId, loadSermon]);
+  }, [sermonStatus, hasActiveClipRender, sermonId, loadSermon]);
 
   const seekTo = useCallback((seconds: number) => {
     const el = mediaRef.current;
@@ -1199,6 +1224,9 @@ export default function SermonWorkspacePage() {
                   setSermon((prev) =>
                     prev ? { ...prev, segments: nextSegments, transcriptText: fullText } : prev
                   )
+                }
+                onFaceTrackUpdated={(nextTrack) =>
+                  setSermon((prev) => (prev ? { ...prev, faceTrack: nextTrack } : prev))
                 }
               />
             )}

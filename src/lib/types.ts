@@ -364,6 +364,7 @@ export interface FaceTrackData {
   height: number;
   fps: number;
   duration: number;
+  trackerVersion?: number;
   points: { t: number; centerX: number; centerY: number; detected: boolean }[];
 }
 

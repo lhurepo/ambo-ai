@@ -1,5 +1,7 @@
 # Ambo AI — Desktop App (The Garden Church Edition)
 
+[![Watch a one-minute video tour of ambo-ai](https://gitdiagram.com/video-badge.svg)](https://gitdiagram.com/lhurepo/ambo-ai/video)
+
 **Turn one sermon into church-branded PDFs, study guides, vertical video clips, and podcast MP3s — 100% private & saved locally on your computer.**
 
 Ambo AI is a native desktop app built with Electron and Next.js. No terminal commands or Node.js setup are required to install or run it.

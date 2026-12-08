@@ -19,6 +19,7 @@ import {
   getAppRootDir,
   getBrandGardenDir,
   getFontsDir,
+  getModelsDir,
   getPythonVenvBin,
   getPythonVenvDir,
   getPythonWorkerScriptsDir,
@@ -27,7 +28,13 @@ import {
   resolveStoredDataFilePath,
 } from "../paths";
 import { decryptSecret, assertSafeDataPath, assertSafeMediaReadPath } from "../security";
-import type { AudioSignalsData, CaptionSettings, LlmProvider, TranscriptSegment } from "../types";
+import type {
+  AudioSignalsData,
+  CaptionSettings,
+  FaceTrackData,
+  LlmProvider,
+  TranscriptSegment,
+} from "../types";
 import { DEFAULT_CAPTION_SETTINGS } from "../types";
 
 const globalForBus = globalThis as unknown as {
@@ -35,6 +42,8 @@ const globalForBus = globalThis as unknown as {
   __amboRunningJobs?: Set<string>;
   __amboResumedOnce?: boolean;
   __amboPythonSetupPromise?: Promise<string>;
+  __amboClipRenderQueue?: string[];
+  __amboClipRenderActive?: Set<string>;
 };
 
 export const jobBus = globalForBus.__amboJobBus || new EventEmitter();
@@ -44,12 +53,19 @@ globalForBus.__amboJobBus = jobBus;
 const runningJobs = globalForBus.__amboRunningJobs || new Set<string>();
 globalForBus.__amboRunningJobs = runningJobs;
 
+const clipRenderQueue = globalForBus.__amboClipRenderQueue || [];
+globalForBus.__amboClipRenderQueue = clipRenderQueue;
+
+const clipRenderActive = globalForBus.__amboClipRenderActive || new Set<string>();
+globalForBus.__amboClipRenderActive = clipRenderActive;
+
 function buildWorkerEnv(): NodeJS.ProcessEnv {
   const base = withLocalBinPath();
   const bundledDirs = getBundledBinDirs();
   return {
     ...base,
     AMBO_BRAND_DIR: getBrandGardenDir(),
+    AMBO_MODELS_DIR: getModelsDir(),
     ...(bundledDirs[0] ? { AMBO_BIN_DIR: bundledDirs[0] } : {}),
   };
 }
@@ -850,10 +866,10 @@ export function resumeInterruptedJobs() {
   try {
     ensureDbInitialized();
     const now = Date.now();
-    // Reset any clips stuck in "rendering" from an unexpected shutdown
+    // Reset any clips stuck in "rendering" or "queued" from an unexpected shutdown
     db.update(clips)
       .set({ renderStatus: "pending", updatedAt: now })
-      .where(eq(clips.renderStatus, "rendering"))
+      .where(inArray(clips.renderStatus, ["rendering", "queued"]))
       .run();
 
     const activeSermons = db
@@ -1390,6 +1406,116 @@ export async function renderClipThumbnailJpg(clipId: string): Promise<string> {
 
   await runCommand(renderPy, args);
   return outFile;
+}
+
+async function drainClipRenderQueue(): Promise<void> {
+  if (clipRenderActive.size > 0) return;
+  while (clipRenderQueue.length > 0) {
+    const nextClipId = clipRenderQueue.shift();
+    if (!nextClipId) continue;
+    clipRenderActive.add(nextClipId);
+    try {
+      await renderClipMp4(nextClipId);
+    } catch (err) {
+      console.warn(`[ClipQueue] Background render failed for ${nextClipId}:`, err);
+    } finally {
+      clipRenderActive.delete(nextClipId);
+    }
+  }
+}
+
+export function enqueueClipRender(clipId: string): {
+  queued: boolean;
+  position: number;
+  renderStatus: string;
+} {
+  ensureDbInitialized();
+  const clip = db.select().from(clips).where(eq(clips.id, clipId)).get();
+  if (!clip) {
+    throw new Error("Clip not found");
+  }
+
+  if (clipRenderActive.has(clipId)) {
+    return { queued: false, position: 0, renderStatus: "rendering" };
+  }
+
+  const existingIdx = clipRenderQueue.indexOf(clipId);
+  if (existingIdx !== -1) {
+    return { queued: true, position: existingIdx + 1, renderStatus: "queued" };
+  }
+
+  db.update(clips)
+    .set({ renderStatus: "queued", renderError: null, updatedAt: Date.now() })
+    .where(eq(clips.id, clipId))
+    .run();
+  emitSermonEvent(clip.sermonId, { type: "clip", clipId, renderStatus: "queued" });
+
+  clipRenderQueue.push(clipId);
+  const position = clipRenderQueue.length;
+  void drainClipRenderQueue();
+  return { queued: true, position, renderStatus: "queued" };
+}
+
+export async function retrackSermonSpeaker(sermonId: string): Promise<FaceTrackData> {
+  ensureDbInitialized();
+  const sermon = db.select().from(sermons).where(eq(sermons.id, sermonId)).get();
+  if (!sermon) throw new Error("Sermon not found");
+  if (!sermon.isVideo) throw new Error("Speaker tracking requires a video sermon.");
+
+  const resolvedMedia = resolveStoredDataFilePath(sermon.mediaPath);
+  if (!resolvedMedia || !fs.existsSync(resolvedMedia)) {
+    throw new Error(
+      sermon.mediaStorageMode === "linked"
+        ? "External media file is offline. Reconnect your external drive and try again."
+        : "Source media file not found for this sermon"
+    );
+  }
+  const safeMediaPath = assertSafeMediaReadPath(resolvedMedia);
+
+  const workDir = assertSafeDataPath(getUploadsDir(sermon.id));
+  fs.mkdirSync(workDir, { recursive: true });
+  const trackOut = assertSafeDataPath(path.join(workDir, "face_track.json"));
+  const renderPy = await ensurePythonWorkerEnv("cv2");
+  const renderScript = path.join(getPythonWorkerScriptsDir(), "render_clip.py");
+
+  await runJsonProgressCommand(
+    renderPy,
+    [renderScript, "--mode", "track", "--input", safeMediaPath, "--output", trackOut],
+    () => {},
+    "speaker tracking failed",
+    "Re-tracking speaker framing..."
+  );
+
+  if (!fs.existsSync(trackOut)) {
+    throw new Error("Speaker tracking did not produce face_track.json");
+  }
+
+  const faceTrackJson = fs.readFileSync(trackOut, "utf8");
+  const parsed = JSON.parse(faceTrackJson) as FaceTrackData;
+  const now = Date.now();
+
+  db.update(sermons)
+    .set({ faceTrackJson, updatedAt: now })
+    .where(eq(sermons.id, sermon.id))
+    .run();
+
+  const sermonClips = db.select().from(clips).where(eq(clips.sermonId, sermon.id)).all();
+  for (const c of sermonClips) {
+    let facialTracking = true;
+    try {
+      const cs = JSON.parse(c.captionSettingsJson || "{}") as Partial<CaptionSettings>;
+      if (cs.facialTracking === false) facialTracking = false;
+    } catch {}
+    if (facialTracking && c.renderStatus === "completed") {
+      db.update(clips)
+        .set({ renderStatus: "pending", updatedAt: now })
+        .where(eq(clips.id, c.id))
+        .run();
+    }
+  }
+
+  emitSermonEvent(sermon.id, { type: "face_track" });
+  return parsed;
 }
 
 export async function ensureSermonMp3(sermonId: string, mediaPath: string): Promise<string> {

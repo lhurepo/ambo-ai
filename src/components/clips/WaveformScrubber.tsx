@@ -12,6 +12,7 @@ interface WaveformScrubberProps {
   segments: TranscriptSegment[];
   onSeek: (sec: number) => void;
   onChangeRange: (nextStartMs: number, nextEndMs: number) => void;
+  shortcutsHint?: boolean;
 }
 
 function fmtSec(sec: number): string {
@@ -30,6 +31,7 @@ export function WaveformScrubber({
   segments,
   onSeek,
   onChangeRange,
+  shortcutsHint = true,
 }: WaveformScrubberProps) {
   const [peaks, setPeaks] = useState<number[]>([]);
   const [zoomed, setZoomed] = useState(true);
@@ -236,6 +238,46 @@ export function WaveformScrubber({
         <span>Click waveform to preview · Drag green handles to trim</span>
         <span>{fmtSec(viewWindow.maxSec)}</span>
       </div>
+      {shortcutsHint && (
+        <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 border-t border-[#EDF1F4] pt-1.5 text-[10px] text-[#70848F]">
+          <span>
+            <kbd className="rounded border border-[#D5E1E6] bg-white px-1 py-0.5 font-mono text-[9px] text-[#0D1F28]">
+              Space
+            </kbd>{" "}
+            Play
+          </span>
+          <span>
+            <kbd className="rounded border border-[#D5E1E6] bg-white px-1 py-0.5 font-mono text-[9px] text-[#0D1F28]">
+              J
+            </kbd>
+            /
+            <kbd className="rounded border border-[#D5E1E6] bg-white px-1 py-0.5 font-mono text-[9px] text-[#0D1F28]">
+              L
+            </kbd>{" "}
+            ±2s
+          </span>
+          <span>
+            <kbd className="rounded border border-[#D5E1E6] bg-white px-1 py-0.5 font-mono text-[9px] text-[#0D1F28]">
+              I
+            </kbd>
+            /
+            <kbd className="rounded border border-[#D5E1E6] bg-white px-1 py-0.5 font-mono text-[9px] text-[#0D1F28]">
+              O
+            </kbd>{" "}
+            Trim In/Out
+          </span>
+          <span>
+            <kbd className="rounded border border-[#D5E1E6] bg-white px-1 py-0.5 font-mono text-[9px] text-[#0D1F28]">
+              [
+            </kbd>
+            /
+            <kbd className="rounded border border-[#D5E1E6] bg-white px-1 py-0.5 font-mono text-[9px] text-[#0D1F28]">
+              ]
+            </kbd>{" "}
+            Switch clip
+          </span>
+        </div>
+      )}
     </div>
   );
 }

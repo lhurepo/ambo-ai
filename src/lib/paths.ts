@@ -159,6 +159,12 @@ export function getChunkUploadsDir(): string {
   return path.join(getDataDir(), "uploads", "_chunk_uploads");
 }
 
+export function getModelsDir(): string {
+  const dir = path.join(getDataDir(), "models");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 export function getFontsDir(): string {
   const candidates = [
     process.env.AMBO_FONTS_DIR ? path.resolve(process.env.AMBO_FONTS_DIR) : "",

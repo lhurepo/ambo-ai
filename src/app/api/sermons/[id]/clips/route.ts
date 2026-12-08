@@ -103,8 +103,19 @@ export async function POST(
     }
 
     // Mode 2: Create custom clip with duplicate-clip detection
-    const startMs = Math.max(0, Math.round(Number(body.startMs ?? 0)));
-    const endMs = Math.max(startMs + 1000, Math.round(Number(body.endMs ?? startMs + 15000)));
+    const maxDurationMs =
+      sermon.durationSec && sermon.durationSec > 0
+        ? Math.max(1000, Math.round(sermon.durationSec * 1000))
+        : null;
+    let startMs = Math.max(0, Math.round(Number(body.startMs ?? 0)));
+    if (maxDurationMs !== null) {
+      startMs = Math.min(startMs, Math.max(0, maxDurationMs - 1000));
+    }
+    let endMs = Math.max(startMs + 1000, Math.round(Number(body.endMs ?? startMs + 15000)));
+    if (maxDurationMs !== null) {
+      endMs = Math.min(endMs, maxDurationMs);
+      endMs = Math.max(startMs + 1000, endMs);
+    }
 
     const duplicate = existingClips.find(
       (c) => Math.abs(c.startMs - startMs) < 1500 && Math.abs(c.endMs - endMs) < 1500

@@ -1,14 +1,29 @@
 import argparse
 import json
+import math
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+# Prefer IPv4 when HuggingFace DNS returns unreachable IPv6 addresses
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _ipv4_first_getaddrinfo(*args, **kwargs):
+    res = _orig_getaddrinfo(*args, **kwargs)
+    v4 = [r for r in res if r[0] == socket.AF_INET]
+    return v4 if v4 else res
+
+
+socket.getaddrinfo = _ipv4_first_getaddrinfo
 
 # Ensure Homebrew, ffmpeg-full, and bundled AMBO_BIN_DIR binaries are visible
 EXTRA_BIN_PATHS = [
@@ -222,89 +237,63 @@ def _probe_video_duration_ffprobe(video_path: str) -> float:
     return 0.0
 
 
-def _detect_face_on_gray(
-    gray: np.ndarray,
-    small_w: int,
-    small_h: int,
-    frontal,
-    profile,
-    prev_x: float,
-    prev_y: float,
-) -> tuple[float, float, bool]:
-    faces = ()
-    if frontal is not None:
-        faces = frontal.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
-    if len(faces) == 0 and profile is not None:
-        faces = profile.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
-    if len(faces) > 0:
-        x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-        return (x + w / 2.0) / float(small_w), (y + h / 2.0) / float(small_h), True
-    return prev_x, prev_y, False
+_YUNET_MODEL_CACHE: str | None = None
+_YUNET_CHECKED = False
 
 
-def _track_faces_ffmpeg_pipe(
-    video_path: str,
-    width: int,
-    height: int,
-    frontal,
-    profile,
-) -> list[dict]:
-    small_w = 480
-    small_h = max(2, int(round(height * (small_w / float(max(1, width))))) // 2 * 2)
-    frame_bytes = small_w * small_h
-    cmd = [
-        "ffmpeg",
-        "-v",
-        "error",
-        "-skip_frame",
-        "nokey",
-        "-i",
-        video_path,
-        "-vf",
-        f"fps=0.5,scale={small_w}:{small_h},format=gray",
-        "-f",
-        "rawvideo",
-        "-",
-    ]
-    raw_points = []
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    idx = 0
+def _ensure_yunet_model_path() -> str | None:
+    global _YUNET_MODEL_CACHE, _YUNET_CHECKED
+    if _YUNET_CHECKED:
+        return _YUNET_MODEL_CACHE
+    _YUNET_CHECKED = True
+
+    candidates: list[Path] = []
+    env_models = os.environ.get("AMBO_MODELS_DIR", "").strip()
+    if env_models:
+        candidates.append(Path(env_models) / "face_detection_yunet_2023mar.onnx")
+    candidates.append(Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx")
+
+    for cand in candidates:
+        if cand.exists() and cand.stat().st_size > 10000:
+            _YUNET_MODEL_CACHE = str(cand)
+            return _YUNET_MODEL_CACHE
+
     try:
-        while proc.stdout is not None:
-            buf = proc.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            gray = np.frombuffer(buf, dtype=np.uint8).reshape((small_h, small_w))
-            prev_x = raw_points[-1]["centerX"] if raw_points else 0.5
-            prev_y = raw_points[-1]["centerY"] if raw_points else 0.42
-            cx, cy, detected = _detect_face_on_gray(
-                gray, small_w, small_h, frontal, profile, prev_x, prev_y
-            )
-            raw_points.append({
-                "t": round(idx * 2.0, 3),
-                "centerX": float(cx),
-                "centerY": float(cy),
-                "detected": detected,
-            })
-            idx += 1
-    finally:
-        if proc.stdout is not None:
-            proc.stdout.close()
-        proc.wait(timeout=10)
-    return raw_points
+        from huggingface_hub import hf_hub_download
+
+        cache_dir = env_models or None
+        for local_only in (True, False):
+            try:
+                path = hf_hub_download(
+                    repo_id="opencv/face_detection_yunet",
+                    filename="face_detection_yunet_2023mar.onnx",
+                    cache_dir=cache_dir,
+                    etag_timeout=10,
+                    local_files_only=local_only,
+                )
+                if path and Path(path).exists():
+                    _YUNET_MODEL_CACHE = path
+                    return _YUNET_MODEL_CACHE
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
 
 
-def track_faces(video_path: str, output_path: str) -> None:
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open video: {video_path}")
+def _create_yunet(det_w: int, det_h: int):
+    if not hasattr(cv2, "FaceDetectorYN"):
+        return None
+    model_path = _ensure_yunet_model_path()
+    if not model_path:
+        return None
+    try:
+        return cv2.FaceDetectorYN.create(model_path, "", (int(det_w), int(det_h)), 0.50, 0.30, 20)
+    except Exception:
+        return None
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
-    duration = total_frames / fps if (fps > 0 and total_frames > 0) else _probe_video_duration_ffprobe(video_path)
 
+def _load_haar_cascades():
     frontal = None
     profile = None
     cascade_cls = getattr(cv2, "CascadeClassifier", None)
@@ -316,58 +305,711 @@ def track_faces(video_path: str, output_path: str) -> None:
             frontal = cascade_cls(frontal_xml)
         if os.path.exists(profile_xml):
             profile = cascade_cls(profile_xml)
+    return frontal, profile
 
-    if duration < 900:
-        sample_interval_sec = 1.0
-    elif duration < 2700:
-        sample_interval_sec = 1.5
-    else:
-        sample_interval_sec = 2.0
-    if duration > 0:
-        sample_interval_sec = max(sample_interval_sec, duration / 900.0)
 
-    raw_points = []
-    seek_stalled = False
-    if duration > 0:
-        sample_times = np.arange(0.0, duration, sample_interval_sec)
-        total_samples = max(1, len(sample_times))
-        last_pct = -10
-        prev_pos_msec = -1.0
-        stall_streak = 0
+class SpeakerTracker:
+    """Multi-signal speaker tracker tuned for fixed-camera landscape sermon videos."""
 
-        for s_idx, t_sec in enumerate(sample_times):
-            cap.set(cv2.CAP_PROP_POS_MSEC, float(t_sec) * 1000.0)
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                break
-            pos_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
-            if s_idx >= 2 and t_sec > 2.0 and pos_msec <= prev_pos_msec + 5.0:
-                stall_streak += 1
-                if stall_streak >= 2:
-                    seek_stalled = True
-                    break
+    def __init__(
+        self,
+        det_w: int,
+        det_h: int,
+        bg_gray: np.ndarray | None = None,
+        seed_x: float | None = None,
+        seed_y: float | None = None,
+    ) -> None:
+        self.det_w = int(det_w)
+        self.det_h = int(det_h)
+        self.bg_gray = bg_gray
+        self.yunet = _create_yunet(self.det_w, self.det_h)
+        self.frontal, self.profile = (
+            _load_haar_cascades() if self.yunet is None else (None, None)
+        )
+        self.prev_gray: np.ndarray | None = None
+        self.prev_prev_gray: np.ndarray | None = None
+        self.last_x: float = float(seed_x) if seed_x is not None else 0.5
+        self.last_y: float = float(seed_y) if seed_y is not None else 0.40
+        self.has_confirm: bool = seed_x is not None
+        self.last_confirm_t: float | None = 0.0 if seed_x is not None else None
+        self.last_box: tuple[int, int, int, int] | None = None
+        self.torso_hist: np.ndarray | None = None
+        self._morph_open = np.ones((3, 3), np.uint8)
+        self._morph_close = np.ones((21, 9), np.uint8)
+
+    def _update_torso_hist(self, frame_small: np.ndarray, x: float, y: float, w: float, h: float) -> None:
+        tx0 = max(0, int(round(x - 0.3 * w)))
+        tx1 = min(self.det_w, int(round(x + 1.3 * w)))
+        ty0 = max(0, int(round(y + 1.1 * h)))
+        ty1 = min(self.det_h, int(round(y + 3.2 * h)))
+        if tx1 - tx0 < 8 or ty1 - ty0 < 8:
+            return
+        hsv = cv2.cvtColor(frame_small[ty0:ty1, tx0:tx1], cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [18, 16], [0, 180, 0, 256])
+        cv2.normalize(hist, hist, 0, 255, cv2.NORM_MINMAX)
+        if self.torso_hist is None:
+            self.torso_hist = hist
+        else:
+            self.torso_hist = 0.3 * hist + 0.7 * self.torso_hist
+            cv2.normalize(self.torso_hist, self.torso_hist, 0, 255, cv2.NORM_MINMAX)
+
+    def _detect_faces(self, frame_small: np.ndarray, gray: np.ndarray) -> list[tuple[float, float, float, float, float]]:
+        faces: list[tuple[float, float, float, float, float]] = []
+        if self.yunet is not None:
+            try:
+                _, dets = self.yunet.detect(frame_small)
+                if dets is not None:
+                    for d in dets:
+                        x, y, w, h = float(d[0]), float(d[1]), float(d[2]), float(d[3])
+                        sc = float(d[14]) if len(d) > 14 else 0.75
+                        if w >= 12 and h >= 12:
+                            faces.append((x, y, w, h, sc))
+            except Exception:
+                pass
+            if faces:
+                return faces
+
+        if self.frontal is not None:
+            try:
+                for x, y, w, h in self.frontal.detectMultiScale(
+                    gray, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
+                ):
+                    faces.append((float(x), float(y), float(w), float(h), 0.75))
+            except Exception:
+                pass
+        if not faces and self.profile is not None:
+            try:
+                for x, y, w, h in self.profile.detectMultiScale(
+                    gray, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
+                ):
+                    faces.append((float(x), float(y), float(w), float(h), 0.70))
+                if not faces:
+                    flipped = cv2.flip(gray, 1)
+                    for x, y, w, h in self.profile.detectMultiScale(
+                        flipped, scaleFactor=1.15, minNeighbors=4, minSize=(22, 22)
+                    ):
+                        faces.append((float(self.det_w - x - w), float(y), float(w), float(h), 0.68))
+            except Exception:
+                pass
+        return faces
+
+    def _advance_gray(self, gray: np.ndarray) -> None:
+        self.prev_prev_gray = self.prev_gray
+        self.prev_gray = gray
+
+    def update(self, frame_small: np.ndarray, t_sec: float) -> dict:
+        gray = cv2.cvtColor(frame_small, cv2.COLOR_BGR2GRAY)
+        fg_mot = None
+        if self.prev_gray is not None:
+            d1 = (cv2.absdiff(gray, self.prev_gray) > 14).astype(np.uint8) * 255
+            if self.prev_prev_gray is not None:
+                d2 = (cv2.absdiff(gray, self.prev_prev_gray) > 14).astype(np.uint8) * 255
+                d2_dil = cv2.dilate(d2, self._morph_open, iterations=1)
+                fg_mot = cv2.bitwise_and(d1, d2_dil)
             else:
-                stall_streak = 0
-            prev_pos_msec = pos_msec
+                fg_mot = d1
+        fg_bg = (
+            (cv2.absdiff(gray, self.bg_gray) > 18).astype(np.uint8) * 255
+            if self.bg_gray is not None
+            else None
+        )
 
-            small_w = 480
-            scale = small_w / float(max(1, width))
-            small_h = max(1, int(round(height * scale)))
-            small = cv2.resize(frame, (small_w, small_h))
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            prev_x = raw_points[-1]["centerX"] if raw_points else 0.5
-            prev_y = raw_points[-1]["centerY"] if raw_points else 0.42
-            cx, cy, detected = _detect_face_on_gray(
-                gray, small_w, small_h, frontal, profile, prev_x, prev_y
-            )
-            raw_points.append({
-                "t": round(float(t_sec), 3),
-                "centerX": float(cx),
-                "centerY": float(cy),
-                "detected": detected,
-            })
+        dt_confirm = max(0.0, t_sec - self.last_confirm_t) if self.last_confirm_t is not None else 1.0
+        sigma_x = min(0.45, 0.14 + 0.08 * dt_confirm)
 
-            pct = int(((s_idx + 1) / float(total_samples)) * 100)
+        # Signal A: Face detection (YuNet primary, Haar fallback)
+        faces = self._detect_faces(frame_small, gray)
+        if faces:
+            best_face = None
+            best_score = -1.0
+            for x, y, w, h, det_score in faces:
+                cx = (x + w / 2.0) / float(self.det_w)
+                cy = (y + h / 2.0) / float(self.det_h)
+                area_norm = (w * h) / float(max(1, self.det_w * self.det_h))
+                stage_y_weight = 1.0 if 0.05 <= cy <= 0.78 else 0.35
+
+                active_frac = 0.0
+                gx0 = max(0, int(round(x - 0.5 * w)))
+                gx1 = min(self.det_w, int(round(x + 1.5 * w)))
+                gy0 = max(0, int(round(y)))
+                gy1 = min(self.det_h, int(round(y + 3.5 * h)))
+                if gx1 > gx0 and gy1 > gy0:
+                    if fg_mot is not None:
+                        active_frac = max(active_frac, float(np.mean(fg_mot[gy0:gy1, gx0:gx1] > 0)))
+                    if fg_bg is not None:
+                        active_frac = max(active_frac, 0.65 * float(np.mean(fg_bg[gy0:gy1, gx0:gx1] > 0)))
+                motion_bonus = 1.0 + 1.8 * min(1.0, active_frac * 6.0)
+
+                continuity_bonus = 1.0
+                if self.has_confirm:
+                    continuity_bonus = 0.35 + 0.65 * math.exp(
+                        -((cx - self.last_x) ** 2) / (2.0 * sigma_x * sigma_x)
+                    )
+
+                score = det_score * (0.4 + min(1.6, math.sqrt(area_norm) * 14.0)) * stage_y_weight * motion_bonus * continuity_bonus
+                if score > best_score:
+                    best_score = score
+                    best_face = (x, y, w, h, cx, cy, score)
+
+            if best_face is not None:
+                x, y, w, h, cx, cy, score = best_face
+                self.last_x = float(max(0.04, min(0.96, cx)))
+                self.last_y = float(max(0.05, min(0.90, cy)))
+                self.has_confirm = True
+                self.last_confirm_t = t_sec
+                bx0 = max(0, int(round(x - 0.5 * w)))
+                by0 = max(0, int(round(y)))
+                bw = min(self.det_w - bx0, max(16, int(round(w * 2.0))))
+                bh = min(self.det_h - by0, max(24, int(round(h * 3.2))))
+                self.last_box = (bx0, by0, bw, bh)
+                self._update_torso_hist(frame_small, x, y, w, h)
+                self._advance_gray(gray)
+                return {
+                    "t": round(float(t_sec), 3),
+                    "centerX": self.last_x,
+                    "centerY": self.last_y,
+                    "confidence": float(min(1.0, score)),
+                    "detected": True,
+                    "source": "face",
+                }
+
+        # Signal B: Fixed-camera foreground + frame motion + torso-histogram silhouette
+        fg_combined = None
+        if fg_mot is not None and fg_bg is not None:
+            fg_combined = cv2.bitwise_or(fg_mot, fg_bg)
+        elif fg_bg is not None:
+            fg_combined = fg_bg
+        elif fg_mot is not None:
+            fg_combined = fg_mot
+
+        if fg_combined is not None:
+            mask = cv2.morphologyEx(fg_combined, cv2.MORPH_OPEN, self._morph_open)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._morph_close)
+            num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+            backproj = None
+            if self.torso_hist is not None and num_labels > 1:
+                hsv_full = cv2.cvtColor(frame_small, cv2.COLOR_BGR2HSV)
+                backproj = cv2.calcBackProject([hsv_full], [0, 1], self.torso_hist, [0, 180, 0, 256], 1.0)
+
+            frame_area = float(max(1, self.det_w * self.det_h))
+            best_blob = None
+            best_blob_score = -1.0
+
+            for lbl in range(1, num_labels):
+                bx, by, bw, bh, area = [int(v) for v in stats[lbl]]
+                if area < 0.0008 * frame_area or area > 0.35 * frame_area:
+                    continue
+                if bw < 8 or bh < 16:
+                    continue
+
+                cx = (bx + bw / 2.0) / float(self.det_w)
+                cy = (by + 0.25 * bh) / float(self.det_h)
+                aspect = bh / float(max(1, bw))
+
+                mot_ratio = (
+                    float(np.mean(fg_mot[by : by + bh, bx : bx + bw] > 0))
+                    if fg_mot is not None
+                    else 0.05
+                )
+
+                # Reject static wide/flat regions such as projection screen slide changes
+                if aspect < 0.75 and mot_ratio < 0.02:
+                    continue
+                near_last = self.has_confirm and abs(cx - self.last_x) <= 0.14
+                if fg_mot is not None and mot_ratio < 0.008 and not near_last:
+                    continue
+
+                stage_y_weight = 1.0 if 0.10 <= cy <= 0.85 else 0.35
+                aspect_weight = 1.15 if 0.8 <= aspect <= 4.5 else (0.75 if aspect >= 0.6 else 0.30)
+                area_weight = min(1.5, math.sqrt(area / frame_area) * 7.5)
+
+                hist_weight = 1.0
+                if backproj is not None:
+                    mean_bp = float(np.mean(backproj[by : by + bh, bx : bx + bw])) / 255.0
+                    hist_weight = 0.7 + 1.1 * min(1.0, mean_bp * 2.5)
+
+                continuity_weight = 1.0
+                if self.has_confirm:
+                    continuity_weight = 0.25 + 0.75 * math.exp(
+                        -((cx - self.last_x) ** 2) / (2.0 * sigma_x * sigma_x)
+                    )
+
+                motion_weight = 0.35 + 2.2 * min(1.0, mot_ratio * 8.0)
+                if near_last and aspect >= 0.75:
+                    motion_weight = max(motion_weight, 0.75)
+
+                b_score = (
+                    area_weight
+                    * stage_y_weight
+                    * aspect_weight
+                    * hist_weight
+                    * continuity_weight
+                    * motion_weight
+                )
+                if b_score > best_blob_score:
+                    best_blob_score = b_score
+                    best_blob = (bx, by, bw, bh, cx, cy)
+
+            if best_blob is not None and best_blob_score > 0.12:
+                bx, by, bw, bh, cx, cy = best_blob
+                self.last_x = float(max(0.04, min(0.96, cx)))
+                self.last_y = float(max(0.05, min(0.90, cy)))
+                self.has_confirm = True
+                self.last_confirm_t = t_sec
+                self.last_box = (bx, by, bw, bh)
+                self._advance_gray(gray)
+                return {
+                    "t": round(float(t_sec), 3),
+                    "centerX": self.last_x,
+                    "centerY": self.last_y,
+                    "confidence": 0.65,
+                    "detected": True,
+                    "source": "motion",
+                }
+
+        # Signal C: Sparse Lucas-Kanade optical flow bridge during brief stillness/occlusion
+        if self.prev_gray is not None and self.last_box is not None and self.has_confirm:
+            bx, by, bw, bh = self.last_box
+            x0 = max(0, bx - 10)
+            y0 = max(0, by - 10)
+            x1 = min(self.det_w, bx + bw + 10)
+            y1 = min(self.det_h, by + bh + 10)
+            if x1 - x0 >= 16 and y1 - y0 >= 16:
+                roi_prev = self.prev_gray[y0:y1, x0:x1]
+                pts0 = cv2.goodFeaturesToTrack(roi_prev, maxCorners=36, qualityLevel=0.05, minDistance=4)
+                if pts0 is not None and len(pts0) >= 4:
+                    pts0 = pts0.astype(np.float32)
+                    pts0[:, 0, 0] += x0
+                    pts0[:, 0, 1] += y0
+                    pts1, st, _ = cv2.calcOpticalFlowPyrLK(self.prev_gray, gray, pts0, None)
+                    if pts1 is not None and st is not None:
+                        good_mask = st.ravel() == 1
+                        if int(np.sum(good_mask)) >= 4:
+                            dxs = pts1[good_mask, 0, 0] - pts0[good_mask, 0, 0]
+                            dys = pts1[good_mask, 0, 1] - pts0[good_mask, 0, 1]
+                            if float(np.std(dxs)) < self.det_w * 0.06:
+                                med_dx = float(np.median(dxs))
+                                med_dy = float(np.median(dys))
+                                self.last_x = float(max(0.04, min(0.96, self.last_x + med_dx / float(self.det_w))))
+                                self.last_y = float(max(0.05, min(0.90, self.last_y + med_dy / float(self.det_h))))
+                                nbx = int(max(0, min(self.det_w - bw, round(bx + med_dx))))
+                                nby = int(max(0, min(self.det_h - bh, round(by + med_dy))))
+                                self.last_box = (nbx, nby, bw, bh)
+                                self.last_confirm_t = t_sec
+                                self._advance_gray(gray)
+                                return {
+                                    "t": round(float(t_sec), 3),
+                                    "centerX": self.last_x,
+                                    "centerY": self.last_y,
+                                    "confidence": 0.4,
+                                    "detected": True,
+                                    "source": "flow",
+                                }
+
+        self._advance_gray(gray)
+        return {
+            "t": round(float(t_sec), 3),
+            "centerX": self.last_x,
+            "centerY": self.last_y,
+            "confidence": 0.0,
+            "detected": False,
+            "source": "hold",
+        }
+
+
+def smooth_speaker_trajectory(
+    raw_points: list[dict],
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+) -> list[dict]:
+    if not raw_points:
+        return [{"t": 0.0, "centerX": 0.5, "centerY": 0.42, "detected": False}]
+
+    n = len(raw_points)
+    ts = [float(p.get("t", 0.0)) for p in raw_points]
+    xs = [float(p.get("centerX", 0.5)) for p in raw_points]
+    ys = [float(p.get("centerY", 0.42)) for p in raw_points]
+    det = [bool(p.get("detected", False)) for p in raw_points]
+
+    crop_w, _, _, _ = compute_crop_box(max(1, src_w), max(1, src_h), max(1, out_w), max(1, out_h), 0.5)
+    crop_w_norm = crop_w / float(max(1, src_w))
+    if crop_w_norm >= 0.99:
+        return [
+            {"t": round(ts[i], 3), "centerX": 0.5, "centerY": round(ys[i], 4), "detected": det[i]}
+            for i in range(n)
+        ]
+
+    min_cx = crop_w_norm / 2.0
+    max_cx = 1.0 - crop_w_norm / 2.0
+
+    # 1. Outlier rejection for isolated 1-2 frame detection glitches
+    for i in range(1, n - 1):
+        if not det[i]:
+            continue
+        prev_idx = max(0, i - 1)
+        next_idx = min(n - 1, i + 1)
+        dt_prev = max(0.05, ts[i] - ts[prev_idx])
+        dt_next = max(0.05, ts[next_idx] - ts[i])
+        if (
+            det[prev_idx]
+            and det[next_idx]
+            and abs(xs[i] - xs[prev_idx]) / dt_prev > 0.70
+            and abs(xs[next_idx] - xs[i]) / dt_next > 0.70
+            and abs(xs[next_idx] - xs[prev_idx]) < 0.14
+        ):
+            det[i] = False
+
+    # 2. Interpolate undetected gaps from confirmed anchors (avoiding false 0.5 snaps)
+    det_indices = [i for i, d in enumerate(det) if d]
+    if det_indices:
+        first_d = det_indices[0]
+        for i in range(0, first_d):
+            xs[i] = xs[first_d]
+            ys[i] = ys[first_d]
+        for k in range(len(det_indices) - 1):
+            a = det_indices[k]
+            b = det_indices[k + 1]
+            if b - a > 1:
+                ta, tb = ts[a], ts[b]
+                span = max(1e-4, tb - ta)
+                for i in range(a + 1, b):
+                    u = (ts[i] - ta) / span
+                    xs[i] = xs[a] + (xs[b] - xs[a]) * u
+                    ys[i] = ys[a] + (ys[b] - ys[a]) * u
+        last_d = det_indices[-1]
+        for i in range(last_d + 1, n):
+            xs[i] = xs[last_d]
+            ys[i] = ys[last_d]
+
+    # 3. Zero-phase speaker center trajectory: time-bounded median (<= 0.6s radius) + symmetric Gaussian
+    med_xs = [
+        float(np.median([xs[j] for j in range(n) if abs(ts[j] - ts[i]) <= 0.60] or [xs[i]]))
+        for i in range(n)
+    ]
+    med_ys = [
+        float(np.median([ys[j] for j in range(n) if abs(ts[j] - ts[i]) <= 0.60] or [ys[i]]))
+        for i in range(n)
+    ]
+
+    def _gauss_smooth(vals: list[float], sigma_sec: float) -> list[float]:
+        if sigma_sec <= 0.01 or n < 3:
+            return list(vals)
+        out_v = []
+        inv_2s2 = 1.0 / (2.0 * sigma_sec * sigma_sec)
+        for i in range(n):
+            ti = ts[i]
+            w_sum = 0.0
+            v_sum = 0.0
+            for j in range(n):
+                dt = ts[j] - ti
+                if abs(dt) > sigma_sec * 3.2:
+                    continue
+                w = math.exp(-(dt * dt) * inv_2s2)
+                w_sum += w
+                v_sum += w * vals[j]
+            out_v.append(v_sum / w_sum if w_sum > 0 else vals[i])
+        return out_v
+
+    s_x = _gauss_smooth(med_xs, 0.35)
+    s_y = _gauss_smooth(med_ys, 0.45)
+
+    # 4. Bidirectional virtual gimbal with deadband + guaranteed inner-40% safe-zone invariant
+    dead_r = 0.06 * crop_w_norm
+    safe_r = 0.20 * crop_w_norm
+    max_speed = 0.48
+    follow_gain = 4.5
+
+    def _gimbal_pass(indices: list[int]) -> list[float]:
+        out_p = [0.0] * n
+        pos = s_x[indices[0]]
+        out_p[indices[0]] = pos
+        prev_t = ts[indices[0]]
+        for idx in indices[1:]:
+            dt = max(0.02, abs(ts[idx] - prev_t))
+            prev_t = ts[idx]
+            target = s_x[idx]
+            err = target - pos
+            if abs(err) > dead_r:
+                excess = err - math.copysign(dead_r, err)
+                step = excess * min(1.0, follow_gain * dt)
+                max_step = max_speed * dt
+                if abs(step) > max_step:
+                    step = math.copysign(max_step, step)
+                pos += step
+            if pos < target - safe_r:
+                pos = target - safe_r
+            elif pos > target + safe_r:
+                pos = target + safe_r
+            out_p[idx] = pos
+        return out_p
+
+    fwd = _gimbal_pass(list(range(n)))
+    bwd = _gimbal_pass(list(range(n - 1, -1, -1)))
+    cam_x = [0.5 * (fwd[i] + bwd[i]) for i in range(n)]
+
+    # Re-enforce guaranteed safe-zone invariant after bidirectional averaging
+    for i in range(n):
+        if cam_x[i] < s_x[i] - safe_r:
+            cam_x[i] = s_x[i] - safe_r
+        elif cam_x[i] > s_x[i] + safe_r:
+            cam_x[i] = s_x[i] + safe_r
+
+    cam_x = _gauss_smooth(cam_x, 0.18)
+
+    smoothed = []
+    for i in range(n):
+        cx = max(min_cx, min(max_cx, cam_x[i]))
+        cy = max(0.15, min(0.85, s_y[i]))
+        smoothed.append({
+            "t": round(ts[i], 3),
+            "centerX": round(float(cx), 4),
+            "centerY": round(float(cy), 4),
+            "detected": det[i],
+        })
+    return smoothed
+
+
+def _rdp_simplify(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    if len(pts) <= 2:
+        return pts
+    t0, x0 = pts[0]
+    t1, x1 = pts[-1]
+    dt = max(1e-6, t1 - t0)
+    max_err = -1.0
+    max_idx = -1
+    for i in range(1, len(pts) - 1):
+        ti, xi = pts[i]
+        x_interp = x0 + (x1 - x0) * ((ti - t0) / dt)
+        err = abs(xi - x_interp)
+        if err > max_err:
+            max_err = err
+            max_idx = i
+    if max_err > eps and max_idx != -1:
+        left = _rdp_simplify(pts[: max_idx + 1], eps)
+        right = _rdp_simplify(pts[max_idx:], eps)
+        return left[:-1] + right
+    return [pts[0], pts[-1]]
+
+
+def build_dynamic_crop_x_expr(
+    points: list[dict],
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+) -> str:
+    crop_w, crop_h, static_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, 0.5)
+    max_x = max(0, src_w - crop_w)
+    if max_x <= 0 or len(points) < 2:
+        if points:
+            med_cx = float(np.median([float(p.get("centerX", 0.5)) for p in points]))
+            _, _, sx, _ = compute_crop_box(src_w, src_h, out_w, out_h, med_cx)
+            return f"w={crop_w}:h={crop_h}:x={sx}:y={crop_y}"
+        return f"w={crop_w}:h={crop_h}:x={static_x}:y={crop_y}"
+
+    raw_xy: list[tuple[float, float]] = []
+    for p in points:
+        t_val = max(0.0, float(p.get("t", 0.0)))
+        cx = float(p.get("centerX", 0.5))
+        px_x = max(0.0, min(float(max_x), cx * src_w - crop_w / 2.0))
+        if raw_xy and abs(t_val - raw_xy[-1][0]) < 0.01:
+            raw_xy[-1] = (t_val, px_x)
+        else:
+            raw_xy.append((t_val, px_x))
+
+    xs_only = [x for _, x in raw_xy]
+    if max(xs_only) - min(xs_only) < 3.0 or len(raw_xy) < 2:
+        sx = int(max(0, min(max_x, round(float(np.median(xs_only))))))
+        return f"w={crop_w}:h={crop_h}:x={sx}:y={crop_y}"
+
+    tol = 2.5
+    simp = _rdp_simplify(raw_xy, tol)
+    while len(simp) > 65 and tol < 20.0:
+        tol *= 1.35
+        simp = _rdp_simplify(raw_xy, tol)
+    if len(simp) > 65:
+        idxs = np.linspace(0, len(simp) - 1, 65, dtype=int)
+        simp = [simp[int(i)] for i in idxs]
+
+    segments: list[tuple[float, float, float, float]] = []
+    for i in range(len(simp) - 1):
+        t0, x0 = simp[i]
+        t1, x1 = simp[i + 1]
+        if t1 > t0 + 0.005:
+            segments.append((t0, x0, t1, x1))
+
+    if not segments:
+        sx = int(max(0, min(max_x, round(simp[0][1]))))
+        return f"w={crop_w}:h={crop_h}:x={sx}:y={crop_y}"
+
+    def _leaf_expr(seg: tuple[float, float, float, float]) -> str:
+        t0, x0, t1, x1 = seg
+        if abs(x1 - x0) < 0.5:
+            return f"{x0:.1f}"
+        dt = max(0.01, t1 - t0)
+        return f"({x0:.1f}+{(x1 - x0):.2f}*clip((t-{t0:.3f})/{dt:.3f},0,1))"
+
+    def _tree_expr(lo: int, hi: int) -> str:
+        if lo == hi:
+            return _leaf_expr(segments[lo])
+        mid = (lo + hi) // 2
+        t_split = segments[mid][2]
+        left = _tree_expr(lo, mid)
+        right = _tree_expr(mid + 1, hi)
+        return f"if(lt(t,{t_split:.3f}),{left},{right})"
+
+    expr = f"clip({_tree_expr(0, len(segments) - 1)},0,{max_x})"
+    return f"w={crop_w}:h={crop_h}:x='{expr}':y={crop_y}"
+
+
+def track_speaker_clip(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    seed_track_points: list[dict] | None = None,
+) -> list[dict]:
+    duration_sec = max(0.5, end_sec - start_sec)
+    sample_fps = 5.0 if duration_sec <= 120.0 else max(2.5, 600.0 / duration_sec)
+    det_w = 640
+    det_h = max(2, int(round(src_h * (det_w / float(max(1, src_w))))) // 2 * 2)
+    frame_bytes = det_w * det_h * 3
+
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-ss",
+        f"{start_sec:.3f}",
+        "-t",
+        f"{duration_sec:.3f}",
+        "-i",
+        str(Path(video_path).resolve()),
+        "-vf",
+        f"fps={sample_fps:.3f},scale={det_w}:{det_h}",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-",
+    ]
+    frames: list[np.ndarray] = []
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        while proc.stdout is not None:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            frame = np.frombuffer(buf, dtype=np.uint8).reshape((det_h, det_w, 3)).copy()
+            frames.append(frame)
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        proc.wait(timeout=15)
+
+    if not frames:
+        return []
+
+    bg_idxs = np.linspace(0, len(frames) - 1, min(25, len(frames)), dtype=int)
+    bg_stack = [cv2.cvtColor(frames[int(i)], cv2.COLOR_BGR2GRAY) for i in bg_idxs]
+    bg_gray = np.median(np.stack(bg_stack, axis=0), axis=0).astype(np.uint8)
+
+    seed_x = None
+    seed_y = None
+    if seed_track_points:
+        det_seeds = [p for p in seed_track_points if p.get("detected")]
+        if det_seeds:
+            seed_x = float(np.median([float(p["centerX"]) for p in det_seeds]))
+            seed_y = float(np.median([float(p.get("centerY", 0.40)) for p in det_seeds]))
+
+    tracker = SpeakerTracker(det_w, det_h, bg_gray=bg_gray, seed_x=seed_x, seed_y=seed_y)
+    raw_points: list[dict] = []
+    for idx, frame in enumerate(frames):
+        t_rel = idx / sample_fps
+        raw_points.append(tracker.update(frame, t_rel))
+
+    return smooth_speaker_trajectory(raw_points, src_w, src_h, out_w, out_h)
+
+
+def track_faces(video_path: str, output_path: str) -> None:
+    has_video, width, height = probe_has_video(video_path)
+    if not has_video:
+        width, height = 1280, 720
+
+    fps = 30.0
+    duration = 0.0
+    cap = cv2.VideoCapture(video_path)
+    if cap.isOpened():
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total_frames > 0 and fps > 0:
+            duration = total_frames / fps
+        cap.release()
+    if duration <= 0:
+        duration = _probe_video_duration_ffprobe(video_path)
+
+    if duration <= 0:
+        sample_fps = 1.0
+    elif duration < 120:
+        sample_fps = 2.0
+    elif duration < 900:
+        sample_fps = 1.0
+    elif duration < 2700:
+        sample_fps = 0.67
+    else:
+        sample_fps = 0.5
+    if duration > 0:
+        sample_fps = max(0.25, min(sample_fps, 1800.0 / duration))
+
+    det_w = 640
+    det_h = max(2, int(round(height * (det_w / float(max(1, width))))) // 2 * 2)
+    frame_bytes = det_w * det_h * 3
+    expected_samples = max(1, int(math.ceil(duration * sample_fps))) if duration > 0 else 100
+
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(Path(video_path).resolve()),
+        "-vf",
+        f"fps={sample_fps:.4f},scale={det_w}:{det_h}",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-",
+    ]
+
+    tracker = SpeakerTracker(det_w, det_h, bg_gray=None)
+    bg_ring: deque[np.ndarray] = deque(maxlen=25)
+    raw_points: list[dict] = []
+    last_pct = -10
+    idx = 0
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        while proc.stdout is not None:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            frame = np.frombuffer(buf, dtype=np.uint8).reshape((det_h, det_w, 3)).copy()
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            bg_ring.append(gray)
+            if len(bg_ring) >= 3 and (tracker.bg_gray is None or idx % 5 == 0):
+                tracker.bg_gray = np.median(np.stack(list(bg_ring), axis=0), axis=0).astype(np.uint8)
+
+            t_sec = idx / sample_fps
+            raw_points.append(tracker.update(frame, t_sec))
+            idx += 1
+
+            pct = min(99, int((idx / float(expected_samples)) * 100))
             if pct >= last_pct + 10:
                 last_pct = pct
                 print(
@@ -378,47 +1020,18 @@ def track_faces(video_path: str, output_path: str) -> None:
                     }),
                     flush=True,
                 )
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        proc.wait(timeout=15)
 
-    cap.release()
-
-    if seek_stalled or not raw_points:
-        raw_points = _track_faces_ffmpeg_pipe(video_path, width, height, frontal, profile)
-
-    if not raw_points:
-        raw_points = [{"t": 0.0, "centerX": 0.5, "centerY": 0.45, "detected": False}]
-
-    # Median filter (window=5) + EMA smoothing + deadband hysteresis to prevent camera jitter
-    xs = [p["centerX"] for p in raw_points]
-    ys = [p["centerY"] for p in raw_points]
-    smoothed = []
-    ema_x = float(np.median(xs[:5]))
-    ema_y = float(np.median(ys[:5]))
-    alpha = 0.14
-    deadband = 0.035
-
-    for i, p in enumerate(raw_points):
-        lo = max(0, i - 2)
-        hi = min(len(xs), i + 3)
-        med_x = float(np.median(xs[lo:hi]))
-        med_y = float(np.median(ys[lo:hi]))
-        cand_x = alpha * med_x + (1.0 - alpha) * ema_x
-        cand_y = alpha * med_y + (1.0 - alpha) * ema_y
-        if abs(cand_x - ema_x) > deadband:
-            ema_x = cand_x
-        if abs(cand_y - ema_y) > deadband:
-            ema_y = cand_y
-        smoothed.append({
-            "t": p["t"],
-            "centerX": round(max(0.15, min(0.85, ema_x)), 4),
-            "centerY": round(max(0.15, min(0.85, ema_y)), 4),
-            "detected": p["detected"],
-        })
-
+    smoothed = smooth_speaker_trajectory(raw_points, width, height, 1080, 1920)
     out = {
         "width": width,
         "height": height,
         "fps": round(fps, 3),
         "duration": round(duration, 3),
+        "trackerVersion": 2,
         "points": smoothed,
     }
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -502,7 +1115,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if float(w.get("end", 0)) > start_sec and float(w.get("start", 0)) < end_sec
     ]
     if not clip_words:
-        clip_words = [{"word": "Ambo AI", "start": start_sec, "end": min(end_sec, start_sec + 2.0)}]
+        ass_path.write_text(header, encoding="utf-8")
+        return
 
     lines = []
     chunk_size = 4
@@ -645,8 +1259,6 @@ def build_pillow_overlay_track(
         w for w in words
         if float(w.get("end", 0)) > start_sec and float(w.get("start", 0)) < end_sec
     ]
-    if not clip_words:
-        clip_words = [{"word": "Ambo AI", "start": start_sec, "end": min(end_sec, start_sec + 2.0)}]
 
     duration_sec = max(0.5, end_sec - start_sec)
     frames_dir = tmp / "caption_frames"
@@ -781,16 +1393,49 @@ def render_clip(args: argparse.Namespace) -> None:
     has_video, src_w, src_h = probe_has_video(args.input)
     facial_tracking = bool(style.get("facialTracking", True))
 
-    center_x = 0.5
+    seed_pts: list[dict] = []
     if facial_tracking and args.face_track_json and Path(args.face_track_json).exists():
         track_data = json.loads(Path(args.face_track_json).read_text(encoding="utf-8"))
-        pts = [p for p in track_data.get("points", []) if start_sec <= p["t"] <= end_sec]
-        if pts:
-            center_x = float(np.median([p["centerX"] for p in pts]))
+        seed_pts = [
+            p for p in track_data.get("points", [])
+            if start_sec - 2.0 <= float(p.get("t", 0.0)) <= end_sec + 2.0
+        ]
+
+    crop_filter = ""
+    if has_video and src_w > 0 and src_h > 0:
+        src_ratio = src_w / float(src_h)
+        target_ratio = out_w / float(out_h)
+        if facial_tracking and src_ratio > target_ratio * 1.02:
+            clip_points = track_speaker_clip(
+                args.input, start_sec, end_sec, src_w, src_h, out_w, out_h, seed_track_points=seed_pts
+            )
+            if not clip_points and seed_pts:
+                shifted = [
+                    {
+                        "t": max(0.0, float(p["t"]) - start_sec),
+                        "centerX": float(p.get("centerX", 0.5)),
+                        "centerY": float(p.get("centerY", 0.42)),
+                        "detected": bool(p.get("detected", False)),
+                    }
+                    for p in seed_pts
+                ]
+                clip_points = smooth_speaker_trajectory(shifted, src_w, src_h, out_w, out_h)
+            crop_args = build_dynamic_crop_x_expr(clip_points, src_w, src_h, out_w, out_h)
+            crop_filter = f"setpts=PTS-STARTPTS,crop={crop_args}"
+        else:
+            center_x = 0.5
+            if facial_tracking and seed_pts:
+                center_x = float(np.median([float(p.get("centerX", 0.5)) for p in seed_pts]))
+            crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
+            crop_filter = f"setpts=PTS-STARTPTS,crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    show_captions = bool(style.get("showCaptions", True))
+    has_words = any(
+        float(w.get("end", 0)) > start_sec and float(w.get("start", 0)) < end_sec
+        for w in words
+    )
+    show_captions = bool(style.get("showCaptions", True)) and has_words
     use_outro = bool(style.get("showOutroBumper", False))
     use_ass = ffmpeg_has_ass_filter()
 
@@ -804,35 +1449,38 @@ def render_clip(args: argparse.Namespace) -> None:
 
         wm_info = make_watermark_png(tmp, out_w, out_h, style)
         render_target = (tmp / "main_body.mp4") if use_outro else out_path.resolve()
+        fc_script = tmp / "filter_complex.txt"
+        input_resolved = str(Path(args.input).resolve())
 
         if not show_captions:
-            if has_video and src_w > 0 and src_h > 0:
-                crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
-                base_chain = f"[0:v:0]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1"
+            if has_video and crop_filter:
+                base_chain = f"[0:v:0]{crop_filter},scale={out_w}:{out_h}:flags=lanczos,setsar=1"
                 if wm_info:
                     wm_path, wm_x, wm_y = wm_info
                     fc = f"{base_chain}[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
+                        "-i", input_resolved,
                         "-i", str(wm_path),
-                        "-filter_complex", fc,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
                     ]
                 else:
-                    vf = f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1"
+                    fc = f"{base_chain}[v]"
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
-                        "-vf", vf,
-                        "-map", "0:v:0", "-map", "0:a:0?",
+                        "-i", input_resolved,
+                        "-filter_complex_script", str(fc_script),
+                        "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
@@ -848,13 +1496,14 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[bg][waves]overlay=0:{wave_y}:shortest=1[b];"
                         f"[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
+                        "-i", input_resolved,
                         "-i", str(wm_path),
-                        "-filter_complex", fc,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
@@ -866,12 +1515,13 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
                         f"[bg][waves]overlay=0:{wave_y}:shortest=1[v]"
                     )
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
-                        "-filter_complex", fc,
+                        "-i", input_resolved,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
@@ -881,35 +1531,37 @@ def render_clip(args: argparse.Namespace) -> None:
             ass_file = tmp / "captions.ass"
             build_ass_file(ass_file, words, style, start_sec, end_sec, out_w, out_h)
 
-            if has_video and src_w > 0 and src_h > 0:
-                crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
+            if has_video and crop_filter:
+                base_ass = (
+                    f"[0:v:0]{crop_filter},scale={out_w}:{out_h}:flags=lanczos,setsar=1,"
+                    f"ass=captions.ass:fontsdir=fonts"
+                )
                 if wm_info:
                     wm_path, wm_x, wm_y = wm_info
-                    fc = (
-                        f"[0:v:0]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1,"
-                        f"ass=captions.ass:fontsdir=fonts[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
-                    )
+                    fc = f"{base_ass}[b];[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
+                        "-i", input_resolved,
                         "-i", str(wm_path),
-                        "-filter_complex", fc,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
                     ]
                 else:
-                    vf = f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1,ass=captions.ass:fontsdir=fonts"
+                    fc = f"{base_ass}[v]"
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
-                        "-vf", vf,
-                        "-map", "0:v:0", "-map", "0:a:0?",
+                        "-i", input_resolved,
+                        "-filter_complex_script", str(fc_script),
+                        "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
                         str(render_target),
@@ -925,13 +1577,14 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[bg][waves]overlay=0:{wave_y}:shortest=1,ass=captions.ass:fontsdir=fonts[b];"
                         f"[b][1:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
+                        "-i", input_resolved,
                         "-i", str(wm_path),
-                        "-filter_complex", fc,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
@@ -943,12 +1596,13 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[0:a]showwaves=s={out_w}x{wave_h}:mode=cline:colors=#BDD630|#F4F2E6:rate=30[waves];"
                         f"[bg][waves]overlay=0:{wave_y}:shortest=1,ass=captions.ass:fontsdir=fonts[v]"
                     )
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
-                        "-filter_complex", fc,
+                        "-i", input_resolved,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
@@ -958,40 +1612,39 @@ def render_clip(args: argparse.Namespace) -> None:
             concat_file = build_pillow_overlay_track(
                 tmp, words, style, start_sec, end_sec, out_w, out_h, fonts_local
             )
-            if has_video and src_w > 0 and src_h > 0:
-                crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
+            if has_video and crop_filter:
+                base_chain = f"[0:v:0]{crop_filter},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
                 if wm_info:
                     wm_path, wm_x, wm_y = wm_info
                     fc = (
-                        f"[0:v:0]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
+                        f"{base_chain}"
                         f"[base][1:v]overlay=0:0:shortest=1[c];"
                         f"[c][2:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
+                        "-i", input_resolved,
                         "-f", "concat", "-safe", "0", "-i", str(concat_file),
                         "-i", str(wm_path),
-                        "-filter_complex", fc,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
                         str(render_target),
                     ]
                 else:
-                    fc = (
-                        f"[0:v:0]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={out_w}:{out_h}:flags=lanczos,setsar=1[base];"
-                        f"[base][1:v]overlay=0:0:shortest=1[v]"
-                    )
+                    fc = f"{base_chain}[base][1:v]overlay=0:0:shortest=1[v]"
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
+                        "-i", input_resolved,
                         "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                        "-filter_complex", fc,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a:0?",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
@@ -1009,14 +1662,15 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[base][1:v]overlay=0:0:shortest=1[c];"
                         f"[c][2:v]overlay={wm_x}:{wm_y}:format=auto[v]"
                     )
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
+                        "-i", input_resolved,
                         "-f", "concat", "-safe", "0", "-i", str(concat_file),
                         "-i", str(wm_path),
-                        "-filter_complex", fc,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
@@ -1029,13 +1683,14 @@ def render_clip(args: argparse.Namespace) -> None:
                         f"[bg][waves]overlay=0:{wave_y}:shortest=1[base];"
                         f"[base][1:v]overlay=0:0:shortest=1[v]"
                     )
+                    fc_script.write_text(fc, encoding="utf-8")
                     cmd = [
                         "ffmpeg", "-y",
                         "-ss", f"{start_sec:.3f}",
                         "-t", f"{duration_sec:.3f}",
-                        "-i", str(Path(args.input).resolve()),
+                        "-i", input_resolved,
                         "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                        "-filter_complex", fc,
+                        "-filter_complex_script", str(fc_script),
                         "-map", "[v]", "-map", "0:a",
                         "-r", "30", "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
@@ -1049,16 +1704,51 @@ def render_clip(args: argparse.Namespace) -> None:
         if use_outro:
             outro_mp4 = tmp / "outro_bumper.mp4"
             make_outro_mp4(tmp, out_w, out_h, fonts_local, outro_mp4)
-            concat_cmd = [
-                "ffmpeg", "-y",
-                "-i", str(render_target),
-                "-i", str(outro_mp4),
-                "-filter_complex", "[0:v]setsar=1,fps=30[v0];[1:v]setsar=1,fps=30[v1];[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[v][a]",
-                "-map", "[v]", "-map", "[a]",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
-                str(out_path.resolve()),
-            ]
+            has_audio = False
+            try:
+                aprobe = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "a",
+                        "-show_entries",
+                        "stream=index",
+                        "-of",
+                        "csv=p=0",
+                        str(render_target),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                has_audio = aprobe.returncode == 0 and bool((aprobe.stdout or "").strip())
+            except Exception:
+                has_audio = True
+
+            if has_audio:
+                concat_cmd = [
+                    "ffmpeg", "-y",
+                    "-i", str(render_target),
+                    "-i", str(outro_mp4),
+                    "-filter_complex", "[0:v]setsar=1,fps=30[v0];[1:v]setsar=1,fps=30[v1];[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[v][a]",
+                    "-map", "[v]", "-map", "[a]",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-movflags", "+faststart",
+                    str(out_path.resolve()),
+                ]
+            else:
+                concat_cmd = [
+                    "ffmpeg", "-y",
+                    "-i", str(render_target),
+                    "-i", str(outro_mp4),
+                    "-filter_complex", "[0:v]setsar=1,fps=30[v0];[1:v]setsar=1,fps=30[v1];[v0][v1]concat=n=2:v=1:a=0[v]",
+                    "-map", "[v]",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    str(out_path.resolve()),
+                ]
             cproc = subprocess.run(concat_cmd, cwd=str(tmp), capture_output=True, text=True)
             if cproc.returncode != 0:
                 raise RuntimeError(f"FFmpeg outro concat failed: {cproc.stderr[-800:]}")
@@ -1078,30 +1768,35 @@ def render_thumbnail(args: argparse.Namespace) -> None:
     has_video, src_w, src_h = probe_has_video(args.input)
     facial_tracking = bool(style.get("facialTracking", True))
 
-    center_x = 0.5
+    track_points: list[dict] = []
     if facial_tracking and args.face_track_json and Path(args.face_track_json).exists():
         track_data = json.loads(Path(args.face_track_json).read_text(encoding="utf-8"))
-        pts = [p for p in track_data.get("points", []) if start_sec <= p["t"] <= end_sec]
-        if pts:
-            center_x = float(np.median([p["centerX"] for p in pts]))
+        track_points = track_data.get("points", [])
 
+    def _interp_track_x(t_val: float) -> float:
+        if not track_points:
+            return 0.5
+        best = min(track_points, key=lambda p: abs(float(p.get("t", 0.0)) - t_val))
+        return float(best.get("centerX", 0.5))
+
+    center_x = _interp_track_x(start_sec + dur_sec * 0.45) if facial_tracking else 0.5
     fonts_dir = Path(args.fonts_dir) if args.fonts_dir else Path(os.getcwd()) / "data" / "fonts"
 
     base_img: Image.Image | None = None
     if has_video and src_w > 0 and src_h > 0:
+        det_w = 480
+        det_h = max(2, int(round(src_h * (det_w / float(max(1, src_w))))) // 2 * 2)
+        yunet = _create_yunet(det_w, det_h)
+        frontal, _ = _load_haar_cascades() if yunet is None else (None, None)
+
         cap = cv2.VideoCapture(args.input)
+        best_score = -1.0
+        best_frame = None
+        best_frame_cx: float | None = None
+        best_t = start_sec + dur_sec * 0.45
+
         if cap.isOpened():
             fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-            frontal = None
-            cascade_cls = getattr(cv2, "CascadeClassifier", None)
-            cv2_data = getattr(cv2, "data", None)
-            if cascade_cls and cv2_data and hasattr(cv2_data, "haarcascades"):
-                frontal_xml = os.path.join(cv2_data.haarcascades, "haarcascade_frontalface_default.xml")
-                if os.path.exists(frontal_xml):
-                    frontal = cascade_cls(frontal_xml)
-            best_score = -1.0
-            best_frame = None
-
             samples = 7
             for k in range(samples):
                 t = start_sec + dur_sec * (0.14 + 0.72 * (k / max(1, samples - 1)))
@@ -1109,42 +1804,63 @@ def render_thumbnail(args: argparse.Namespace) -> None:
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     continue
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                small = cv2.resize(frame, (det_w, det_h))
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
                 sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-                faces = ()
-                if frontal is not None:
-                    faces = frontal.detectMultiScale(
-                        cv2.resize(gray, (320, max(1, int(320 * src_h / src_w)))), 1.15, 4
-                    )
-                score = sharp + (180.0 if len(faces) > 0 else 0.0)
+                face_bonus = 0.0
+                frame_cx: float | None = None
+                if yunet is not None:
+                    try:
+                        _, dets = yunet.detect(small)
+                        if dets is not None and len(dets) > 0:
+                            top_f = max(dets, key=lambda d: float(d[2]) * float(d[3]))
+                            frame_cx = (float(top_f[0]) + float(top_f[2]) / 2.0) / float(det_w)
+                            face_bonus = 200.0
+                    except Exception:
+                        pass
+                elif frontal is not None:
+                    faces = frontal.detectMultiScale(gray, 1.15, 4)
+                    if len(faces) > 0:
+                        fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+                        frame_cx = (float(fx) + float(fw) / 2.0) / float(det_w)
+                        face_bonus = 180.0
+                score = sharp + face_bonus
                 if score > best_score:
                     best_score = score
                     best_frame = frame
+                    best_frame_cx = frame_cx
+                    best_t = t
             cap.release()
 
-            if best_frame is None:
-                with tempfile.TemporaryDirectory(prefix="ambo_thumb_") as tmp_thumb:
-                    jpg_tmp = Path(tmp_thumb) / "frame.jpg"
-                    mid_sec = start_sec + dur_sec * 0.45
-                    proc = subprocess.run(
-                        [
-                            "ffmpeg", "-y",
-                            "-ss", f"{mid_sec:.2f}",
-                            "-i", str(Path(args.input).resolve()),
-                            "-frames:v", "1", "-q:v", "2",
-                            str(jpg_tmp),
-                        ],
-                        capture_output=True,
-                    )
-                    if proc.returncode == 0 and jpg_tmp.exists():
-                        best_frame = cv2.imread(str(jpg_tmp))
+        if best_frame is None:
+            with tempfile.TemporaryDirectory(prefix="ambo_thumb_") as tmp_thumb:
+                jpg_tmp = Path(tmp_thumb) / "frame.jpg"
+                mid_sec = start_sec + dur_sec * 0.45
+                proc = subprocess.run(
+                    [
+                        "ffmpeg", "-y",
+                        "-ss", f"{mid_sec:.2f}",
+                        "-i", str(Path(args.input).resolve()),
+                        "-frames:v", "1", "-q:v", "2",
+                        str(jpg_tmp),
+                    ],
+                    capture_output=True,
+                )
+                if proc.returncode == 0 and jpg_tmp.exists():
+                    best_frame = cv2.imread(str(jpg_tmp))
+                    best_t = mid_sec
 
-            if best_frame is not None:
-                crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
-                cropped = best_frame[crop_y : crop_y + crop_h, crop_x : crop_x + crop_w]
-                resized = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
-                rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-                base_img = Image.fromarray(rgb)
+        if best_frame is not None:
+            if facial_tracking:
+                if best_frame_cx is not None:
+                    center_x = best_frame_cx
+                else:
+                    center_x = _interp_track_x(best_t)
+            crop_w, crop_h, crop_x, crop_y = compute_crop_box(src_w, src_h, out_w, out_h, center_x)
+            cropped = best_frame[crop_y : crop_y + crop_h, crop_x : crop_x + crop_w]
+            resized = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            base_img = Image.fromarray(rgb)
 
     if base_img is None:
         base_img = Image.new("RGB", (out_w, out_h), (29, 53, 25))
